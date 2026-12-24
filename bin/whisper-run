@@ -1,7 +1,26 @@
 #!/usr/bin/env bash
-exec whisper-server \
-  -m "$HOME/ai/whisper-models/ggml-large-v3-turbo.bin" \
-  --host 127.0.0.1 \
-  --port 8081 \
-  --inference-path /v1/audio/transcriptions \
-  -l auto
+set -euo pipefail
+
+eval "$(llm-config --export-env)"
+
+if [[ ! -f "$LLM_WHISPER_MODEL" ]]; then
+    echo "Error: Whisper model not found at $LLM_WHISPER_MODEL" >&2
+    echo "Update [services.whisper].model in ~/.config/llm-gui/config.toml" >&2
+    exit 1
+fi
+
+CMD=(
+    "$LLM_WHISPER_BIN"
+    -m "$LLM_WHISPER_MODEL"
+    --host "$LLM_WHISPER_HOST"
+    --port "$LLM_WHISPER_PORT"
+    -l "$LLM_WHISPER_LANG"
+)
+
+if [[ -n "$LLM_WHISPER_EXTRA" ]]; then
+    # shellcheck disable=SC2206
+    CMD+=($LLM_WHISPER_EXTRA)
+fi
+
+CMD+=("$@")
+exec "${CMD[@]}"

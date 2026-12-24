@@ -1,61 +1,72 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-MODELS_DIR="$HOME/ai/models"
-STATE_DIR="$HOME/.local/state/llm-ui"
-PRESET_FILE="$STATE_DIR/router-presets.ini"
-mkdir -p "$STATE_DIR"
+eval "$(llm-config --export-env)"
 
-echo "Generiere Router-Presets aus $MODELS_DIR/*/model.conf ..."
-: > "$PRESET_FILE"
+mkdir -p "$LLM_STATE_DIR"
+PRESET_FILE="$LLM_STATE_DIR/router-presets.ini"
 
-for dir in "$MODELS_DIR"/*/; do
-  [[ -d "$dir" ]] || continue
-  name=$(basename "$dir")
-  model_file=$(find "$dir" -maxdepth 1 -name "*.gguf" ! -name "*mmproj*" | sort | head -n 1)
-  [[ -z "$model_file" ]] && continue
-  mmproj_file=$(find "$dir" -maxdepth 1 -name "*mmproj*.gguf" | sort | head -n 1)
-
-  # Standardwerte
-  CTX_SIZE=65536
-  TEMP=0.6
-  TOP_P=0.95
-  TOP_K=""
-  MIN_P=""
-  CACHE_REUSE=256
-
-  [[ -f "$dir/model.conf" ]] && source "$dir/model.conf"
-
-  {
-    echo "[$name]"
-    echo "model = $model_file"
-    echo "ctx-size = $CTX_SIZE"
-    echo "temp = $TEMP"
-    echo "top-p = $TOP_P"
-    [[ -n "$TOP_K" ]] && echo "top-k = $TOP_K"
-    [[ -n "$MIN_P" ]] && echo "min-p = $MIN_P"
-    if [[ -n "$mmproj_file" ]]; then
-      echo "mmproj = $mmproj_file"
-      echo "image-min-tokens = 1024"
-      echo "image-max-tokens = 4096"
-    else
-      echo "cache-reuse = $CACHE_REUSE"
-    fi
+{
+    echo "[*]"
+    echo "ctx-size = $LLM_DEF_CTX"
+    echo "temp = $LLM_DEF_TEMP"
+    echo "top-p = $LLM_DEF_TOP_P"
+    echo "top-k = $LLM_DEF_TOP_K"
+    echo "min-p = $LLM_DEF_MIN_P"
+    echo "cache-reuse = $LLM_DEF_CACHE_REUSE"
     echo ""
-  } >> "$PRESET_FILE"
-done
+} > "$PRESET_FILE"
 
-echo "Starte llama-server im Multi-Model-Router-Modus (Port 8080)..."
-exec llama-server \
-  --models-preset "$PRESET_FILE" \
-  --models-max 1 \
-  --host 127.0.0.1 \
-  --port 8080 \
-  --cors-origins "http://localhost:3000,http://127.0.0.1:3000" \
-  -ngl 999 \
-  -lm none \
-  -np 1 \
-  -fa on \
-  --cache-type-k q8_0 \
-  --cache-type-v q8_0 \
-  --jinja
+if [[ -d "$LLM_MODELS_DIR" ]]; then
+    for dir in "$LLM_MODELS_DIR"/*/; do
+        [[ -d "$dir" ]] || continue
+        name="$(basename "$dir")"
+        model_file="$(find "$dir" -maxdepth 1 -type f -name '*.gguf' ! -iname '*mmproj*' | sort | head -n 1)"
+        [[ -n "$model_file" ]] || continue
+        mmproj_file="$(find "$dir" -maxdepth 1 -type f -iname '*mmproj*.gguf' | sort | head -n 1)"
+
+        CTX_SIZE="$LLM_DEF_CTX"
+        TEMP="$LLM_DEF_TEMP"
+        TOP_P="$LLM_DEF_TOP_P"
+        TOP_K="$LLM_DEF_TOP_K"
+        MIN_P="$LLM_DEF_MIN_P"
+        CACHE_REUSE="$LLM_DEF_CACHE_REUSE"
+        EXTRA_ARGS=""
+
+        if [[ -f "$dir/model.conf" ]]; then
+            # shellcheck disable=SC1090
+            source "$dir/model.conf"
+        fi
+
+        {
+            echo "[$name]"
+            echo "model = $model_file"
+            [[ -n "$mmproj_file" ]] && echo "mmproj = $mmproj_file"
+            echo "ctx-size = $CTX_SIZE"
+            echo "temp = $TEMP"
+            echo "top-p = $TOP_P"
+            echo "top-k = $TOP_K"
+            echo "min-p = $MIN_P"
+            echo "cache-reuse = $CACHE_REUSE"
+            echo ""
+        } >> "$PRESET_FILE"
+    done
+fi
+
+CMD=(
+    "$LLM_SERVER_BIN"
+    --models-preset "$PRESET_FILE"
+    --models-max "$LLM_ROUTER_MAX"
+    --host "$LLM_HOST"
+    --port "$LLM_PORT"
+)
+
+if [[ -n "$LLM_GLOBAL_EXTRA_ARGS" ]]; then
+    # shellcheck disable=SC2206
+    CMD+=($LLM_GLOBAL_EXTRA_ARGS)
+fi
+
+CMD+=("$@")
+
+echo "Starting llama-server router on $LLM_HOST:$LLM_PORT (presets: $PRESET_FILE) ..."
+exec "${CMD[@]}"

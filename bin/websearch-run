@@ -1,3 +1,17 @@
 #!/usr/bin/env bash
-export SEARXNG_SETTINGS_PATH="$HOME/.config/searxng/settings.yml"
-exec "$HOME/ai/searxng/.venv/bin/python" -m searx.webapp
+set -euo pipefail
+
+eval "$(llm-config --export-env)"
+
+if [[ ! -d "$LLM_SEARXNG_DIR" ]]; then
+    echo "Error: SearXNG directory not found at $LLM_SEARXNG_DIR" >&2
+    echo "Update [services.searxng] in ~/.config/llm-gui/config.toml" >&2
+    exit 1
+fi
+
+cd "$LLM_SEARXNG_DIR"
+export SEARXNG_SETTINGS_PATH="$LLM_SEARXNG_SETTINGS"
+export SEARXNG_SECRET="$LLM_SEARXNG_SECRET"
+export SEARXNG_PORT="$LLM_SEARXNG_PORT"
+
+exec "$LLM_SEARXNG_PY" -m searx.webapp "$@"

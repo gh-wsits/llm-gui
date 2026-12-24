@@ -1,31 +1,53 @@
 #!/usr/bin/env bash
-PYTHON_BIN="$HOME/.local/share/uv/tools/piper-tts/bin/python"
-exec "$PYTHON_BIN" - << 'PY'
-import io, re, wave
+set -euo pipefail
+
+CFG_PATH="$(llm-config --path)"
+PYTHON_BIN="$(python3 -c 'import os, tomllib, sys; c=tomllib.load(open(sys.argv[1],"rb")); print(os.path.expanduser(c.get("services",{}).get("tts",{}).get("python_bin","~/.local/share/uv/tools/piper-tts/bin/python")))' "$CFG_PATH")"
+
+if [[ ! -x "$PYTHON_BIN" ]]; then
+    echo "Error: Piper TTS Python environment not found at $PYTHON_BIN" >&2
+    echo "Update [services.tts].python_bin in ~/.config/llm-gui/config.toml" >&2
+    exit 1
+fi
+
+exec "$PYTHON_BIN" - "$CFG_PATH" << 'PY'
+import io, os, re, sys, tomllib, wave
 from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from piper_tts import PiperVoice
-from lingua import Language, LanguageDetectorBuilder
+from lingua import IsoCode639_1, Language, LanguageDetectorBuilder
 import uvicorn
 
-VOICE_DIR = Path.home() / "ai" / "piper-voices"
-VOICE_MAP = {
-    Language.GERMAN: "de_DE-thorsten-high.onnx",
-    Language.ENGLISH: "en_US-lessac-medium.onnx",
-    Language.POLISH: "pl_PL-darkman-medium.onnx",
-    Language.FRENCH: "fr_FR-siwis-medium.onnx",
-    Language.DUTCH: "nl_NL-mls-medium.onnx",
-}
+with open(sys.argv[1], "rb") as f:
+    cfg = tomllib.load(f).get("services", {}).get("tts", {})
+
+host = cfg.get("host", "127.0.0.1")
+port = int(cfg.get("port", 8082))
+voice_dir = Path(os.path.expanduser(cfg.get("voices_dir", "~/ai/piper-voices")))
+default_code = cfg.get("default_lang", "en").upper()
+voice_cfg = cfg.get("voices", {})
 
 voices = {}
-for lang, fname in VOICE_MAP.items():
-    p = VOICE_DIR / fname
-    if p.exists():
-        print(f"Lade Stimme für {lang.name}: {fname}", flush=True)
+for code, fname in voice_cfg.items():
+    iso = getattr(IsoCode639_1, code.upper(), None)
+    lang = Language.from_iso_code_639_1(iso) if iso else None
+    p = Path(os.path.expanduser(fname))
+    if not p.is_absolute():
+        p = voice_dir / p
+    if lang and p.exists():
+        print(f"Loaded voice for {lang.name}: {p.name}", flush=True)
         voices[lang] = PiperVoice.load(str(p))
 
-DEFAULT_LANG = Language.GERMAN if Language.GERMAN in voices else next(iter(voices))
+if not voices:
+    print(f"Error: No Piper ONNX voice files found in {voice_dir}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+default_iso = getattr(IsoCode639_1, default_code, None)
+default_lang = Language.from_iso_code_639_1(default_iso) if default_iso else None
+if default_lang not in voices:
+    default_lang = next(iter(voices))
+
 detector = LanguageDetectorBuilder.from_languages(*voices.keys()).build()
 app = FastAPI()
 
@@ -45,15 +67,13 @@ async def speech(req: Request):
     if not text:
         return Response(content=b"", media_type="audio/wav")
 
-    # Gesamtsprache als Fallback für sehr kurze Einzelwörter
-    doc_lang = detector.detect_language_of(text) or DEFAULT_LANG
+    doc_lang = detector.detect_language_of(text) or default_lang
     pcm_chunks = []
     sample_rate = 22050
 
     for sentence in split_sentences(text):
-        # Bei sehr kurzen Fragmenten (< 18 Zeichen) Gesamtsprache behalten, sonst satzweise erkennen
         lang = (detector.detect_language_of(sentence) or doc_lang) if len(sentence) >= 18 else doc_lang
-        voice = voices.get(lang, voices[DEFAULT_LANG])
+        voice = voices.get(lang, voices[default_lang])
         tmp = io.BytesIO()
         with wave.open(tmp, "wb") as w_in:
             voice.synthesize_wav(sentence, w_in)
@@ -71,6 +91,6 @@ async def speech(req: Request):
 
     return Response(content=out_buf.getvalue(), media_type="audio/wav")
 
-print(f"Satz-Multilingual TTS bereit auf http://localhost:8082 ({len(voices)} Stimmen)", flush=True)
-uvicorn.run(app, host="127.0.0.1", port=8082, log_level="warning")
+print(f"Multilingual TTS ready on http://{host}:{port} ({len(voices)} voices)", flush=True)
+uvicorn.run(app, host=host, port=port, log_level="warning")
 PY

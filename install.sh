@@ -13,38 +13,40 @@ fi
 
 mkdir -p "$BIN_DIR" "$SHARE_DIR"
 
-echo "Installiere llm-gui im Modus: $MODE"
+echo "Installing llm-gui ($MODE mode)..."
 
 backup_if_regular() {
     local target="$1"
     if [[ -e "$target" && ! -L "$target" ]]; then
         mkdir -p "$BACKUP_DIR"
         mv "$target" "$BACKUP_DIR/"
-        echo "  Backup erstellt: $target -> $BACKUP_DIR/"
+        echo "  Backed up: $target -> $BACKUP_DIR/"
     fi
 }
 
-# UI-Datei installieren
-backup_if_regular "$SHARE_DIR/llm-gui.ui"
-rm -f "$SHARE_DIR/llm-gui.ui"
-if [[ "$MODE" == "symlink" ]]; then
-    ln -s "$REPO_DIR/ui/llm-gui.ui" "$SHARE_DIR/llm-gui.ui"
-else
-    cp "$REPO_DIR/ui/llm-gui.ui" "$SHARE_DIR/llm-gui.ui"
-fi
+install_item() {
+    local src="$1"
+    local dst="$2"
+    local exec_flag="${3:-0}"
+    backup_if_regular "$dst"
+    rm -f "$dst"
+    if [[ "$MODE" == "symlink" ]]; then
+        ln -s "$src" "$dst"
+    else
+        cp "$src" "$dst"
+        [[ "$exec_flag" == "1" ]] && chmod +x "$dst"
+    fi
+}
 
-# Skripte installieren
+install_item "$REPO_DIR/ui/llm-gui.ui" "$SHARE_DIR/llm-gui.ui" 0
+install_item "$REPO_DIR/config/config.example.toml" "$SHARE_DIR/config.example.toml" 0
+
 for script in "$REPO_DIR"/bin/*; do
     name="$(basename "$script")"
-    target="$BIN_DIR/$name"
-    backup_if_regular "$target"
-    rm -f "$target"
-    if [[ "$MODE" == "symlink" ]]; then
-        ln -s "$script" "$target"
-    else
-        cp "$script" "$target"
-        chmod +x "$target"
-    fi
+    install_item "$script" "$BIN_DIR/$name" 1
 done
 
-echo "Fertig! Starte die Oberfläche mit: llm-gui"
+# Ensure user config exists (~/.config/llm-gui/config.toml)
+"$BIN_DIR/llm-config"
+
+echo "Done! Launch with: llm-gui"

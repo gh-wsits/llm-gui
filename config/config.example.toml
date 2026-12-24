@@ -1,0 +1,63 @@
+# llm-gui configuration file
+# Automatically copied to ~/.config/llm-gui/config.toml on first run.
+
+[general]
+window_title = "LLM Control Center"
+models_dir = "~/ai/models"
+state_dir = "~/.local/state/llm-ui"
+refresh_interval_ms = 800
+
+[llama]
+binary = "llama-server"
+host = "0.0.0.0"
+port = 8080
+alias = "local-coder"
+default_ctx_size = 32768
+default_temp = 0.7
+default_top_p = 0.9
+default_top_k = 40
+default_min_p = 0.05
+default_cache_reuse = 256
+global_extra_args = "-fa on -ngl 99"
+router_models_max = 1
+
+[services.webui]
+enabled = true
+label = "Open WebUI"
+port = 3000
+command = "open-webui serve --port 3000"
+
+[services.whisper]
+enabled = true
+label = "Whisper STT"
+port = 8081
+binary = "whisper-server"
+host = "0.0.0.0"
+model = "~/ai/whisper/ggml-large-v3-turbo.bin"
+language = "auto"
+extra_args = "-fa"
+
+[services.tts]
+enabled = true
+label = "Piper TTS"
+port = 8082
+host = "127.0.0.1"
+python_bin = "~/.local/share/uv/tools/piper-tts/bin/python"
+voices_dir = "~/ai/piper-voices"
+default_lang = "en"
+
+[services.tts.voices]
+de = "de_DE-thorsten-high.onnx"
+en = "en_US-lessac-medium.onnx"
+pl = "pl_PL-darkman-medium.onnx"
+fr = "fr_FR-siwis-medium.onnx"
+nl = "nl_NL-mls-medium.onnx"
+
+[services.searxng]
+enabled = true
+label = "SearXNG Search"
+port = 8888
+working_dir = "~/ai/searxng"
+python_bin = "~/ai/searxng/.venv/bin/python"
+settings_path = "~/ai/searxng/settings.yml"
+secret_key = "change-me-to-a-random-secret-key"

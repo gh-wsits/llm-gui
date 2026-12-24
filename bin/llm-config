@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Shared configuration loader for llm-gui and its CLI wrappers."""
+
+from pathlib import Path
+import os
+import shlex
+import shutil
+import sys
+import tomllib
+
+CONFIG_DIR = Path.home() / ".config/llm-gui"
+CONFIG_FILE = CONFIG_DIR / "config.toml"
+
+_REPO_EXAMPLE = Path(__file__).resolve().parent.parent / "config/config.example.toml"
+_SHARE_EXAMPLE = Path.home() / ".local/share/llm-gui/config.example.toml"
+EXAMPLE_FILE = _REPO_EXAMPLE if _REPO_EXAMPLE.exists() else _SHARE_EXAMPLE
+
+
+def ensure_config() -> Path:
+    """Create user config.toml from example if it does not exist yet."""
+    if not CONFIG_FILE.exists():
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if EXAMPLE_FILE.exists():
+            shutil.copy2(EXAMPLE_FILE, CONFIG_FILE)
+        else:
+            CONFIG_FILE.write_text("", encoding="utf-8")
+    return CONFIG_FILE
+
+
+def load_config() -> dict:
+    """Load and return the parsed TOML configuration."""
+    cfg_path = ensure_config()
+    with open(cfg_path, "rb") as f:
+        return tomllib.load(f)
+
+
+def expand(path_str: str) -> str:
+    """Expand ~ and environment variables in path strings."""
+    return os.path.expandvars(os.path.expanduser(str(path_str)))
+
+
+def export_shell_env(cfg: dict) -> str:
+    """Render flattened shell-safe environment variables for Bash wrappers."""
+    gen = cfg.get("general", {})
+    llama = cfg.get("llama", {})
+    svcs = cfg.get("services", {})
+    webui = svcs.get("webui", {})
+    whisper = svcs.get("whisper", {})
+    tts = svcs.get("tts", {})
+    searxng = svcs.get("searxng", {})
+
+    env_map = {
+        "LLM_MODELS_DIR": expand(gen.get("models_dir", "~/ai/models")),
+        "LLM_STATE_DIR": expand(gen.get("state_dir", "~/.local/state/llm-ui")),
+        "LLM_SERVER_BIN": expand(llama.get("binary", "llama-server")),
+        "LLM_HOST": str(llama.get("host", "0.0.0.0")),
+        "LLM_PORT": str(llama.get("port", 8080)),
+        "LLM_ALIAS": str(llama.get("alias", "local-coder")),
+        "LLM_DEF_CTX": str(llama.get("default_ctx_size", 32768)),
+        "LLM_DEF_TEMP": str(llama.get("default_temp", 0.7)),
+        "LLM_DEF_TOP_P": str(llama.get("default_top_p", 0.9)),
+        "LLM_DEF_TOP_K": str(llama.get("default_top_k", 40)),
+        "LLM_DEF_MIN_P": str(llama.get("default_min_p", 0.05)),
+        "LLM_DEF_CACHE_REUSE": str(llama.get("default_cache_reuse", 256)),
+        "LLM_GLOBAL_EXTRA_ARGS": str(llama.get("global_extra_args", "-fa on -ngl 99")),
+        "LLM_ROUTER_MAX": str(llama.get("router_models_max", 1)),
+        "LLM_WEBUI_ENABLED": "1" if webui.get("enabled", True) else "0",
+        "LLM_WEBUI_PORT": str(webui.get("port", 3000)),
+        "LLM_WEBUI_CMD": str(webui.get("command", "open-webui serve --port 3000")),
+        "LLM_WHISPER_ENABLED": "1" if whisper.get("enabled", True) else "0",
+        "LLM_WHISPER_PORT": str(whisper.get("port", 8081)),
+        "LLM_WHISPER_BIN": expand(whisper.get("binary", "whisper-server")),
+        "LLM_WHISPER_HOST": str(whisper.get("host", "0.0.0.0")),
+        "LLM_WHISPER_MODEL": expand(whisper.get("model", "~/ai/whisper/ggml-large-v3-turbo.bin")),
+        "LLM_WHISPER_LANG": str(whisper.get("language", "auto")),
+        "LLM_WHISPER_EXTRA": str(whisper.get("extra_args", "-fa")),
+        "LLM_TTS_ENABLED": "1" if tts.get("enabled", True) else "0",
+        "LLM_TTS_PORT": str(tts.get("port", 8082)),
+        "LLM_TTS_HOST": str(tts.get("host", "0.0.0.0")),
+        "LLM_TTS_BIN": expand(tts.get("piper_binary", "piper-tts")),
+        "LLM_SEARXNG_ENABLED": "1" if searxng.get("enabled", True) else "0",
+        "LLM_SEARXNG_PORT": str(searxng.get("port", 8888)),
+        "LLM_SEARXNG_DIR": expand(searxng.get("working_dir", "~/ai/searxng")),
+        "LLM_SEARXNG_PY": expand(searxng.get("python_bin", "~/ai/searxng/.venv/bin/python")),
+        "LLM_SEARXNG_SETTINGS": expand(searxng.get("settings_path", "~/ai/searxng/settings.yml")),
+        "LLM_SEARXNG_SECRET": str(searxng.get("secret_key", "change-me-to-a-random-secret-key")),
+    }
+    return "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_map.items())
+
+
+if __name__ == "__main__":
+    cfg = load_config()
+    if "--export-env" in sys.argv:
+        print(export_shell_env(cfg))
+    elif "--path" in sys.argv:
+        print(CONFIG_FILE)
+    else:
+        print(f"Config loaded from: {CONFIG_FILE}")

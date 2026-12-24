@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.svg" alt="LLM Control Center Logo" width="88" />
+  <img src="docs/logo.svg?v=2" alt="LLM Control Center Logo" width="88">
 </p>
 
 <h1 align="center">LLM Control Center (<code>llm-cc</code>)</h1>

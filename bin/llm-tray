@@ -1,115 +1,138 @@
 #!/usr/bin/env python3
-import os, signal, subprocess, sys, time, warnings
-warnings.filterwarnings("ignore", category=DeprecationWarning)
+"""System tray applet synchronized with llm-gui state and config.toml."""
+
+import importlib.machinery
+import importlib.util
+import os
 from pathlib import Path
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib
+from gi.repository import GLib, Gtk
 
-MODELS_DIR = Path.home() / "ai" / "models"
-STATE_DIR = Path.home() / ".local" / "state" / "llm-ui"
-LLM_PID, LLM_ACT, LLM_LOG = STATE_DIR / "llama.pid", STATE_DIR / "active.txt", STATE_DIR / "llama.log"
-WEB_PID, WEB_LOG = STATE_DIR / "webui.pid", STATE_DIR / "webui.log"
-WHI_PID, WHI_LOG = STATE_DIR / "whisper.pid", STATE_DIR / "whisper.log"
-TTS_PID, TTS_LOG = STATE_DIR / "tts.pid", STATE_DIR / "tts.log"
-STATE_DIR.mkdir(parents=True, exist_ok=True)
+_CFG_MOD_PATH = str(Path(__file__).resolve().parent / "llm-config")
+_loader = importlib.machinery.SourceFileLoader("llm_config", _CFG_MOD_PATH)
+_spec = importlib.util.spec_from_file_location("llm_config", _CFG_MOD_PATH, loader=_loader)
+llm_config = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(llm_config)
 
-def check_pid(pf, clean=None):
-    if not pf.exists(): return None
+
+def is_pid_running(pid_file: Path) -> int | None:
+    if not pid_file.exists():
+        return None
     try:
-        pid = int(pf.read_text().strip())
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
         os.kill(pid, 0)
         return pid
-    except Exception:
-        pf.unlink(missing_ok=True)
-        if clean: clean.unlink(missing_ok=True)
+    except (ValueError, ProcessLookupError, PermissionError, OSError):
+        pid_file.unlink(missing_ok=True)
         return None
 
-def stop_proc(pf, clean=None):
-    if pid := check_pid(pf, clean):
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-            for _ in range(30):
-                os.kill(pid, 0)
-                time.sleep(0.1)
-        except Exception:
-            try: os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except Exception: pass
-    pf.unlink(missing_ok=True)
-    if clean: clean.unlink(missing_ok=True)
+
+def is_port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.15)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
 
 class LLMTray:
-    def __init__(self, open_ui=False):
+    def __init__(self):
+        self.cfg = llm_config.load_config()
+        gen = self.cfg.get("general", {})
+        self.state_dir = Path(llm_config.expand(gen.get("state_dir", "~/.local/state/llm-ui")))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.services_cfg = self.cfg.get("services", {})
+
         self.icon = Gtk.StatusIcon()
-        self.icon.connect("popup-menu", self.on_popup)
-        self.icon.connect("activate", lambda _: self.build_menu().popup_at_pointer(None))
-        self.update_status()
-        GLib.timeout_add_seconds(2, self.update_status)
-        if open_ui: self.open_tui()
+        self.icon.set_from_icon_name("applications-science")
+        self.icon.set_tooltip_text("LLM Control Center")
+        self.icon.connect("activate", lambda *_: subprocess.Popen(["llm-gui"], start_new_session=True))
+        self.icon.connect("popup-menu", self._on_popup_menu)
 
-    def get_active(self):
-        return LLM_ACT.read_text().strip() if check_pid(LLM_PID, LLM_ACT) and LLM_ACT.exists() else None
+        self._update_tooltip()
+        GLib.timeout_add(1500, self._update_tooltip)
 
-    def update_status(self):
-        act, web, whi, tts = self.get_active(), bool(check_pid(WEB_PID)), bool(check_pid(WHI_PID)), bool(check_pid(TTS_PID))
-        self.icon.set_from_icon_name("media-playback-start" if (act or web or whi or tts) else "media-playback-stop")
-        self.icon.set_tooltip_text(f"LLM: {act or 'Aus'} | WebUI: {'An' if web else 'Aus'} | STT: {'An' if whi else 'Aus'} | TTS: {'An' if tts else 'Aus'}")
+    def _spawn(self, cmd: list[str], pid_file: Path, log_file: Path):
+        if not shutil.which(cmd[0]) and not Path(cmd[0]).exists():
+            return
+        with open(log_file, "ab") as lf:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        pid_file.write_text(str(proc.pid), encoding="utf-8")
+
+    def _stop(self, pid_file: Path):
+        pid = is_pid_running(pid_file)
+        if pid is not None:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        pid_file.unlink(missing_ok=True)
+
+    def _toggle_service(self, key: str, cmd: list[str], port: int):
+        pid_file = self.state_dir / f"{key}.pid"
+        log_file = self.state_dir / f"{key}.log"
+        if is_pid_running(pid_file) is not None or is_port_in_use(port):
+            self._stop(pid_file)
+        else:
+            self._spawn(cmd, pid_file, log_file)
+
+    def _on_popup_menu(self, icon, button, activate_time):
+        menu = Gtk.Menu()
+
+        item_open = Gtk.MenuItem(label="Open LLM Control Center")
+        item_open.connect("activate", lambda *_: subprocess.Popen(["llm-gui"], start_new_session=True))
+        menu.append(item_open)
+        menu.append(Gtk.SeparatorMenuItem())
+
+        if is_pid_running(self.state_dir / "llama.pid") is not None:
+            item_stop = Gtk.MenuItem(label="Stop llama-server")
+            item_stop.connect("activate", lambda *_: (self._stop(self.state_dir / "llama.pid"), (self.state_dir / "active.txt").unlink(missing_ok=True)))
+            menu.append(item_stop)
+        else:
+            item_router = Gtk.MenuItem(label="Start Router Mode")
+            item_router.connect("activate", lambda *_: (self._spawn(["llm-router"], self.state_dir / "llama.pid", self.state_dir / "llama.log"), (self.state_dir / "active.txt").write_text("ROUTER", encoding="utf-8")))
+            menu.append(item_router)
+
+        svc_specs = [
+            ("webui", "Open WebUI", shlex.split(self.services_cfg.get("webui", {}).get("command", "open-webui serve --port 3000")), 3000),
+            ("whisper", "Whisper STT", ["whisper-run"], 8081),
+            ("tts", "Piper TTS", ["tts-run"], 8082),
+            ("searxng", "SearXNG Search", ["websearch-run"], 8888),
+        ]
+
+        menu.append(Gtk.SeparatorMenuItem())
+        for key, default_label, cmd, default_port in svc_specs:
+            scfg = self.services_cfg.get(key, {})
+            if not scfg.get("enabled", True):
+                continue
+            label = scfg.get("label", default_label)
+            port = int(scfg.get("port", default_port))
+            running = is_pid_running(self.state_dir / f"{key}.pid") is not None or is_port_in_use(port)
+            item = Gtk.CheckMenuItem(label=label)
+            item.set_active(running)
+            item.connect("toggled", lambda _w, k=key, c=cmd, p=port: self._toggle_service(k, c, p))
+            menu.append(item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        item_quit = Gtk.MenuItem(label="Quit Tray")
+        item_quit.connect("activate", Gtk.main_quit)
+        menu.append(item_quit)
+
+        menu.show_all()
+        menu.popup(None, None, None, None, button, activate_time)
+
+    def _update_tooltip(self) -> bool:
+        llm_pid = is_pid_running(self.state_dir / "llama.pid")
+        active = (self.state_dir / "active.txt").read_text(encoding="utf-8").strip() if (self.state_dir / "active.txt").exists() else "Stopped"
+        self.icon.set_tooltip_text(f"LLM Control Center ({active if llm_pid else 'Stopped'})")
         return True
 
-    def toggle_svc(self, pf, lf, cmd):
-        if check_pid(pf): stop_proc(pf)
-        else:
-            lf.write_text("")
-            p = subprocess.Popen(cmd, stdout=open(lf, "w"), stderr=subprocess.STDOUT, start_new_session=True)
-            pf.write_text(str(p.pid))
-        self.update_status()
-
-    def start_model(self, _, name):
-        stop_proc(LLM_PID, LLM_ACT); LLM_LOG.write_text("")
-        p = subprocess.Popen([str(Path.home() / ".local/bin/llm-run"), name], stdout=open(LLM_LOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
-        LLM_PID.write_text(str(p.pid)); LLM_ACT.write_text(name); self.update_status()
-
-    def open_tui(self, _=None):
-        subprocess.Popen(["xfce4-terminal", "-e", str(Path.home() / ".local/bin/llm-ui")])
-
-    def build_menu(self):
-        menu = Gtk.Menu()
-        act, web, whi, tts = self.get_active(), bool(check_pid(WEB_PID)), bool(check_pid(WHI_PID)), bool(check_pid(TTS_PID))
-        hdr = Gtk.MenuItem(label=f"LLM: {act or 'Aus'} | WebUI: {'An' if web else 'Aus'} | STT: {'An' if whi else 'Aus'} | TTS: {'An' if tts else 'Aus'}")
-        hdr.set_sensitive(False); menu.append(hdr); menu.append(Gtk.SeparatorMenuItem())
-
-        if MODELS_DIR.exists():
-            for d in sorted(MODELS_DIR.iterdir()):
-                if d.is_dir() and any(d.glob("*.gguf")):
-                    it = Gtk.MenuItem(label=f"{'● ' if d.name == act else '   '}Starte {d.name}")
-                    it.connect("activate", self.start_model, d.name); menu.append(it)
-
-        menu.append(Gtk.SeparatorMenuItem())
-        s_llm = Gtk.MenuItem(label="LLM-Server stoppen (GTT freigeben)")
-        s_llm.set_sensitive(bool(act))
-        s_llm.connect("activate", lambda _: (stop_proc(LLM_PID, LLM_ACT), self.update_status()))
-        menu.append(s_llm)
-
-        for lbl, pf, lf, cmd in [
-            ("Open WebUI stoppen" if web else "Open WebUI starten (Port 3000)", WEB_PID, WEB_LOG, ["open-webui", "serve", "--port", "3000"]),
-            ("Whisper STT stoppen" if whi else "Whisper STT starten (Port 8081)", WHI_PID, WHI_LOG, [str(Path.home() / ".local/bin/whisper-run")]),
-            ("Piper TTS stoppen" if tts else "Piper TTS starten (Port 8082)", TTS_PID, TTS_LOG, [str(Path.home() / ".local/bin/tts-run")]),
-        ]:
-            it = Gtk.MenuItem(label=lbl)
-            it.connect("activate", lambda _, p=pf, l=lf, c=cmd: self.toggle_svc(p, l, c))
-            menu.append(it)
-
-        menu.append(Gtk.SeparatorMenuItem())
-        for lbl, fn in [("GUI Control Center öffnen (llm-gui)", lambda _: subprocess.Popen([str(Path.home() / ".local/bin/llm-gui")])),
-                        ("Terminal-UI öffnen (llm-ui)", self.open_tui),
-                        ("Open WebUI im Browser öffnen", lambda _: subprocess.Popen(["xdg-open", "http://localhost:3000"])),
-                        ("Tray-Icon beenden", lambda _: Gtk.main_quit())]:
-            it = Gtk.MenuItem(label=lbl); it.connect("activate", fn); menu.append(it)
-        menu.show_all(); return menu
-
-    def on_popup(self, icon, btn, t):
-        self.build_menu().popup(None, None, Gtk.StatusIcon.position_menu, icon, btn, t)
 
 if __name__ == "__main__":
-    LLMTray(open_ui="--ui" in sys.argv)
+    LLMTray()
     Gtk.main()

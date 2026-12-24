@@ -1,238 +1,473 @@
 #!/usr/bin/env python3
-import os, signal, subprocess, time
+"""GTK3 Control Center for local llama.cpp and companion AI services."""
+
+import importlib.machinery
+import importlib.util
+import os
 from pathlib import Path
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import webbrowser
+
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
 
-UI_FILE = Path.home() / ".local" / "share" / "llm-gui" / "llm-gui.ui"
-MODELS_DIR = Path.home() / "ai" / "models"
-STATE_DIR = Path.home() / ".local" / "state" / "llm-ui"
-LLM_PID, LLM_ACT, LLM_LOG = STATE_DIR / "llama.pid", STATE_DIR / "active.txt", STATE_DIR / "llama.log"
-WEB_PID, WEB_LOG = STATE_DIR / "webui.pid", STATE_DIR / "webui.log"
-WHI_PID, WHI_LOG = STATE_DIR / "whisper.pid", STATE_DIR / "whisper.log"
-TTS_PID, TTS_LOG = STATE_DIR / "tts.pid", STATE_DIR / "tts.log"
-SEA_PID, SEA_LOG = STATE_DIR / "searxng.pid", STATE_DIR / "searxng.log"
-STATE_DIR.mkdir(parents=True, exist_ok=True)
+_CFG_MOD_PATH = Path(__file__).resolve().parent / "llm-config"
+_loader = importlib.machinery.SourceFileLoader("llm_config", str(_CFG_MOD_PATH))
+_spec = importlib.util.spec_from_file_location("llm_config", str(_CFG_MOD_PATH), loader=_loader)
+llm_config = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(llm_config)
 
-
-def get_mem():
-    ru = rt = gu = gt = 0.0
-    try:
-        info = {l.split()[0].rstrip(":"): int(l.split()[1]) for l in open("/proc/meminfo") if len(l.split()) >= 2}
-        rt, ru = info.get("MemTotal", 0) / 1048576, (info.get("MemTotal", 0) - info.get("MemAvailable", 0)) / 1048576
-    except Exception:
-        pass
-    for c in sorted(Path("/sys/class/drm").glob("card*/device")):
-        if (c / "mem_info_gtt_total").exists():
-            gt = int((c / "mem_info_gtt_total").read_text()) / (1024**3)
-            gu = int((c / "mem_info_gtt_used").read_text()) / (1024**3)
-            break
-    return ru, rt, gu, gt
+_LOCAL_UI = Path(__file__).resolve().parent.parent / "ui/llm-gui.ui"
+UI_FILE = _LOCAL_UI if _LOCAL_UI.exists() else Path.home() / ".local/share/llm-gui/llm-gui.ui"
 
 
-def check_pid(pf, clean=None):
-    if not pf.exists():
+def format_bytes(num_bytes: int) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if num_bytes < 1024.0:
+            return f"{num_bytes:.1f} {unit}"
+        num_bytes /= 1024.0
+    return f"{num_bytes:.1f} PB"
+
+
+def is_pid_running(pid_file: Path) -> int | None:
+    if not pid_file.exists():
         return None
     try:
-        pid = int(pf.read_text().strip())
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
         os.kill(pid, 0)
         return pid
-    except Exception:
-        pf.unlink(missing_ok=True)
-        if clean:
-            clean.unlink(missing_ok=True)
+    except (ValueError, ProcessLookupError, PermissionError, OSError):
+        pid_file.unlink(missing_ok=True)
         return None
 
 
-def stop_proc(pf, clean=None):
-    if pid := check_pid(pf, clean):
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-            for _ in range(30):
-                os.kill(pid, 0)
-                time.sleep(0.1)
-        except Exception:
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except Exception:
-                pass
-    pf.unlink(missing_ok=True)
-    if clean:
-        clean.unlink(missing_ok=True)
+def is_port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.15)
+        return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-class LLMController:
-    def __init__(self, builder: Gtk.Builder):
-        self.updating_ui = False
-        self.selected_model = None
+class LLMControlCenter:
+    def __init__(self):
+        self.cfg = llm_config.load_config()
+        gen = self.cfg.get("general", {})
+        self.models_dir = Path(llm_config.expand(gen.get("models_dir", "~/ai/models")))
+        self.state_dir = Path(llm_config.expand(gen.get("state_dir", "~/.local/state/llm-ui")))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.refresh_ms = int(gen.get("refresh_interval_ms", 800))
 
-        # UI-Objekte aus .ui referenzieren
-        self.window = builder.get_object("main_window")
-        self.model_store = builder.get_object("model_store")
-        self.tree_models = builder.get_object("tree_models")
-        self.lbl_llm_status = builder.get_object("lbl_llm_status")
-        self.sw_webui = builder.get_object("sw_webui")
-        self.sw_whisper = builder.get_object("sw_whisper")
-        self.sw_tts = builder.get_object("sw_tts")
-        self.sw_search = builder.get_object("sw_search")
-        self.bar_ram = builder.get_object("bar_ram")
-        self.bar_gtt = builder.get_object("bar_gtt")
-        self.notebook = builder.get_object("notebook")
-        self.tv_conf = builder.get_object("tv_conf")
+        self.llama_cfg = self.cfg.get("llama", {})
+        self.services_cfg = self.cfg.get("services", {})
+        self._syncing_switches = False
+        self.log_views: dict[str, dict] = {}
 
-        self.logs = [
-            (builder.get_object("tv_log_llm").get_buffer(), builder.get_object("sc_log_llm"), LLM_LOG),
-            (builder.get_object("tv_log_web").get_buffer(), builder.get_object("sc_log_web"), WEB_LOG),
-            (builder.get_object("tv_log_whi").get_buffer(), builder.get_object("sc_log_whi"), WHI_LOG),
-            (builder.get_object("tv_log_tts").get_buffer(), builder.get_object("sc_log_tts"), TTS_LOG),
-            (builder.get_object("tv_log_search").get_buffer(), builder.get_object("sc_log_search"), SEA_LOG),
-        ]
+        css = Gtk.CssProvider()
+        css.load_from_data(b"#log_view { font-family: monospace; font-size: 9pt; }")
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self.builder = Gtk.Builder.new_from_file(str(UI_FILE))
+        self.window: Gtk.ApplicationWindow = self.builder.get_object("main_window")
+        self.window.set_title(gen.get("window_title", "LLM Control Center"))
+        self.window.connect("destroy", Gtk.main_quit)
 
-        # Spalten für TreeView binden
-        for idx, title in enumerate(["Status", "Modell-Ordner", "Größe", "Typ", "Kontext", "Beschreibung"]):
-            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
-            col.set_resizable(True)
-            self.tree_models.append_column(col)
+        self.models_store: Gtk.ListStore = self.builder.get_object("models_store")
+        self.models_tree: Gtk.TreeView = self.builder.get_object("models_tree")
+        self.lbl_llm_status: Gtk.Label = self.builder.get_object("lbl_llm_status")
+        self.lbl_status_msg: Gtk.Label = self.builder.get_object("lbl_status_msg")
+        self.lbl_models_path: Gtk.Label = self.builder.get_object("lbl_models_path")
+        self.lbl_models_path.set_text(f"Models: {self.models_dir}")
+
+        self._setup_tree_columns()
+        self._setup_services()
+        self._setup_log_tabs()
+        self._connect_signals()
 
         self.refresh_models()
-        self.refresh_status()
-        GLib.timeout_add(800, self.refresh_status)
+        self.poll_status()
+        GLib.timeout_add(self.refresh_ms, self.poll_status)
+
+    def set_status(self, message: str):
+        self.lbl_status_msg.set_text(message)
+
+    def _setup_tree_columns(self):
+        columns = [
+            ("Model", 0, False, 0.0),
+            ("Description", 5, True, 0.0),
+            ("Size", 1, False, 1.0),
+            ("Context", 2, False, 1.0),
+            ("Vision", 3, False, 0.5),
+            ("Status", 4, False, 0.5),
+        ]
+        for title, col_idx, expand, xalign in columns:
+            renderer = Gtk.CellRendererText()
+            renderer.set_property("xalign", xalign)
+            if col_idx == 5:
+                renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
+            col = Gtk.TreeViewColumn(title, renderer, text=col_idx)
+            col.set_resizable(True)
+            col.set_expand(expand)
+            if col_idx == 0:
+                col.set_sizing(Gtk.TreeViewColumnSizing.AUTOSIZE)
+            col.set_sort_column_id(col_idx)
+            self.models_tree.append_column(col)
+
+    def _setup_services(self):
+        self.service_defs = {
+            "webui": {
+                "box": self.builder.get_object("box_svc_webui"),
+                "label": self.builder.get_object("lbl_svc_webui"),
+                "switch": self.builder.get_object("sw_webui"),
+                "pid": self.state_dir / "webui.pid",
+                "log": self.state_dir / "webui.log",
+                "cmd": shlex.split(self.services_cfg.get("webui", {}).get("command", "open-webui serve --port 3000")),
+                "port": int(self.services_cfg.get("webui", {}).get("port", 3000)),
+            },
+            "whisper": {
+                "box": self.builder.get_object("box_svc_whisper"),
+                "label": self.builder.get_object("lbl_svc_whisper"),
+                "switch": self.builder.get_object("sw_whisper"),
+                "pid": self.state_dir / "whisper.pid",
+                "log": self.state_dir / "whisper.log",
+                "cmd": ["whisper-run"],
+                "port": int(self.services_cfg.get("whisper", {}).get("port", 8081)),
+            },
+            "tts": {
+                "box": self.builder.get_object("box_svc_tts"),
+                "label": self.builder.get_object("lbl_svc_tts"),
+                "switch": self.builder.get_object("sw_tts"),
+                "pid": self.state_dir / "tts.pid",
+                "log": self.state_dir / "tts.log",
+                "cmd": ["tts-run"],
+                "port": int(self.services_cfg.get("tts", {}).get("port", 8082)),
+            },
+            "searxng": {
+                "box": self.builder.get_object("box_svc_searxng"),
+                "label": self.builder.get_object("lbl_svc_searxng"),
+                "switch": self.builder.get_object("sw_searxng"),
+                "pid": self.state_dir / "searxng.pid",
+                "log": self.state_dir / "searxng.log",
+                "cmd": ["websearch-run"],
+                "port": int(self.services_cfg.get("searxng", {}).get("port", 8888)),
+            },
+        }
+        for key, svc in self.service_defs.items():
+            scfg = self.services_cfg.get(key, {})
+            svc["box"].set_visible(bool(scfg.get("enabled", True)))
+            if "label" in scfg:
+                svc["label"].set_text(str(scfg["label"]))
+            svc["switch"].connect("notify::active", self._on_service_switch, key)
+
+    def _setup_log_tabs(self):
+        notebook: Gtk.Notebook = self.builder.get_object("log_notebook")
+        tabs = [("llama", "llama-server", self.state_dir / "llama.log")]
+        for key in ("webui", "whisper", "tts", "searxng"):
+            scfg = self.services_cfg.get(key, {})
+            if scfg.get("enabled", True):
+                tabs.append((key, scfg.get("label", key.capitalize()), self.service_defs[key]["log"]))
+
+        for key, title, log_path in tabs:
+            sw = Gtk.ScrolledWindow()
+            sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            tv = Gtk.TextView()
+            tv.set_editable(False)
+            tv.set_cursor_visible(False)
+            tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            tv.set_name("log_view")
+            sw.add(tv)
+            notebook.append_page(sw, Gtk.Label(label=title))
+            self.log_views[key] = {
+                "path": log_path,
+                "offset": 0,
+                "scrolled": sw,
+                "textview": tv,
+                "buffer": tv.get_buffer(),
+            }
+        notebook.show_all()
+
+    def _connect_signals(self):
+        self.models_tree.get_selection().connect("changed", self._on_model_selected)
+        self.builder.get_object("btn_start_single").connect("clicked", self._on_start_single)
+        self.builder.get_object("btn_start_router").connect("clicked", self._on_start_router)
+        self.builder.get_object("btn_stop_llm").connect("clicked", self._on_stop_llm)
+        self.builder.get_object("btn_refresh").connect("clicked", lambda *_: self.refresh_models())
+        self.builder.get_object("btn_save_conf").connect("clicked", self._on_save_conf)
+        self.builder.get_object("btn_open_webui").connect("clicked", self._on_open_browser)
+        self.builder.get_object("btn_open_config").connect("clicked", self._on_open_config)
+        self.builder.get_object("btn_log_bottom").connect("clicked", self._on_jump_bottom)
+        self.builder.get_object("btn_log_clear").connect("clicked", self._on_clear_log)
+
+    def _parse_model_conf(self, conf_path: Path) -> dict:
+        data = {
+            "DESCRIPTION": "",
+            "CTX_SIZE": str(self.llama_cfg.get("default_ctx_size", 32768)),
+            "TEMP": str(self.llama_cfg.get("default_temp", 0.7)),
+            "TOP_P": str(self.llama_cfg.get("default_top_p", 0.9)),
+            "TOP_K": str(self.llama_cfg.get("default_top_k", 40)),
+            "MIN_P": str(self.llama_cfg.get("default_min_p", 0.05)),
+            "CACHE_REUSE": str(self.llama_cfg.get("default_cache_reuse", 256)),
+            "EXTRA_ARGS": "",
+        }
+        if not conf_path.exists():
+            return data
+        for line in conf_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            data[k] = v
+        return data
+
+    def _get_selected_model_name(self) -> str | None:
+        model, treeiter = self.models_tree.get_selection().get_selected()
+        return model[treeiter][0] if treeiter is not None else None
 
     def refresh_models(self):
-        act = LLM_ACT.read_text().strip() if check_pid(LLM_PID, LLM_ACT) and LLM_ACT.exists() else None
-        self.model_store.clear()
-        if not MODELS_DIR.exists():
+        selected_name = self._get_selected_model_name()
+        active_file = self.state_dir / "active.txt"
+        active_mode = active_file.read_text(encoding="utf-8").strip() if active_file.exists() else ""
+        llm_running = is_pid_running(self.state_dir / "llama.pid") is not None
+
+        self.models_store.clear()
+        if not self.models_dir.exists():
+            self.set_status(f"Models directory not found: {self.models_dir}")
             return
-        for d in sorted(MODELS_DIR.iterdir()):
-            if not d.is_dir():
+
+        restored_iter = None
+        for entry in sorted(self.models_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir():
                 continue
-            ggufs = sorted(p for p in d.glob("*.gguf") if "mmproj" not in p.name.lower())
+            ggufs = [f for f in entry.iterdir() if f.is_file() and f.suffix.lower() == ".gguf" and "mmproj" not in f.name.lower()]
             if not ggufs:
                 continue
-            mm = sorted(d.glob("*mmproj*.gguf"))
-            conf = {}
-            cf = d / "model.conf"
-            if cf.exists():
-                for l in cf.read_text().splitlines():
-                    if "=" in l and not l.strip().startswith("#"):
-                        k, v = l.split("=", 1)
-                        conf[k.strip()] = v.strip().strip('"').strip("'")
-            gb = sum(p.stat().st_size for p in ggufs + mm) / (1024**3)
-            st = "● LÄUFT" if d.name == act else ""
-            self.model_store.append([st, d.name, f"{gb:.1f} GB", "Vision" if mm else "Text", conf.get("CTX_SIZE", "65536"), conf.get("DESCRIPTION", "")])
+            has_mmproj = any(f.is_file() and f.suffix.lower() == ".gguf" and "mmproj" in f.name.lower() for f in entry.iterdir())
+            total_size = sum(f.stat().st_size for f in entry.iterdir() if f.is_file() and f.suffix.lower() == ".gguf")
+            conf = self._parse_model_conf(entry / "model.conf")
 
-    def _toggle_service(self, sw, pf, lf, cmd):
-        if self.updating_ui:
+            status = "Active" if (llm_running and active_mode == entry.name) else ("Router" if (llm_running and active_mode == "ROUTER") else "")
+            it = self.models_store.append([
+                entry.name, format_bytes(total_size), conf["CTX_SIZE"],
+                "Yes" if has_mmproj else "-", status, conf["DESCRIPTION"] or entry.name,
+            ])
+            if entry.name == selected_name:
+                restored_iter = it
+
+        if restored_iter is not None:
+            self.models_tree.get_selection().select_iter(restored_iter)
+        elif len(self.models_store) > 0:
+            self.models_tree.get_selection().select_iter(self.models_store.get_iter_first())
+
+    def _on_model_selected(self, selection: Gtk.TreeSelection):
+        model, treeiter = selection.get_selected()
+        if treeiter is None:
             return
-        if sw.get_active():
-            if not check_pid(pf):
-                lf.write_text("")
-                p = subprocess.Popen(cmd, stdout=open(lf, "w"), stderr=subprocess.STDOUT, start_new_session=True)
-                pf.write_text(str(p.pid))
+        name = model[treeiter][0]
+        conf = self._parse_model_conf(self.models_dir / name / "model.conf")
+        self.builder.get_object("ent_description").set_text(conf["DESCRIPTION"])
+        self.builder.get_object("ent_ctx_size").set_text(conf["CTX_SIZE"])
+        self.builder.get_object("ent_cache_reuse").set_text(conf["CACHE_REUSE"])
+        self.builder.get_object("ent_temp").set_text(conf["TEMP"])
+        self.builder.get_object("ent_top_p").set_text(conf["TOP_P"])
+        self.builder.get_object("ent_top_k").set_text(conf["TOP_K"])
+        self.builder.get_object("ent_min_p").set_text(conf["MIN_P"])
+        self.builder.get_object("ent_extra_args").set_text(conf["EXTRA_ARGS"])
+
+    def _on_save_conf(self, *_):
+        name = self._get_selected_model_name()
+        if not name:
+            self.set_status("No model selected.")
+            return
+        conf_path = self.models_dir / name / "model.conf"
+        fields = {
+            "DESCRIPTION": self.builder.get_object("ent_description").get_text().strip(),
+            "CTX_SIZE": self.builder.get_object("ent_ctx_size").get_text().strip(),
+            "TEMP": self.builder.get_object("ent_temp").get_text().strip(),
+            "TOP_P": self.builder.get_object("ent_top_p").get_text().strip(),
+            "TOP_K": self.builder.get_object("ent_top_k").get_text().strip(),
+            "MIN_P": self.builder.get_object("ent_min_p").get_text().strip(),
+            "CACHE_REUSE": self.builder.get_object("ent_cache_reuse").get_text().strip(),
+            "EXTRA_ARGS": self.builder.get_object("ent_extra_args").get_text().strip(),
+        }
+        lines = [f"{k}={shlex.quote(v)}" for k, v in fields.items()]
+        conf_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.refresh_models()
+        self.set_status(f"Saved model.conf for '{name}'.")
+
+    def _spawn_process(self, cmd: list[str], pid_file: Path, log_file: Path) -> bool:
+        if not shutil.which(cmd[0]) and not Path(cmd[0]).exists():
+            self.set_status(f"Error: Executable '{cmd[0]}' not found in PATH.")
+            return False
+        log_file.write_text("", encoding="utf-8")
+        with open(log_file, "ab") as lf:
+            proc = subprocess.Popen(
+                cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True
+            )
+        pid_file.write_text(str(proc.pid), encoding="utf-8")
+        return True
+
+    def _stop_process(self, pid_file: Path):
+        pid = is_pid_running(pid_file)
+        if pid is not None:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        pid_file.unlink(missing_ok=True)
+
+    def _on_start_single(self, *_):
+        name = self._get_selected_model_name()
+        if not name:
+            self.set_status("Select a model from the list first.")
+            return
+        self._on_stop_llm()
+        port = int(self.llama_cfg.get("port", 8080))
+        if is_port_in_use(port):
+            self.set_status(f"Warning: Port {port} is already occupied by an external process.")
+            return
+        self.log_views["llama"]["offset"] = 0
+        self.log_views["llama"]["buffer"].set_text("")
+        if self._spawn_process(["llm-run", name], self.state_dir / "llama.pid", self.state_dir / "llama.log"):
+            (self.state_dir / "active.txt").write_text(name, encoding="utf-8")
+            self.set_status(f"Starting llama-server with model '{name}'...")
+            self.refresh_models()
+
+    def _on_start_router(self, *_):
+        self._on_stop_llm()
+        port = int(self.llama_cfg.get("port", 8080))
+        if is_port_in_use(port):
+            self.set_status(f"Warning: Port {port} is already occupied by an external process.")
+            return
+        self.log_views["llama"]["offset"] = 0
+        self.log_views["llama"]["buffer"].set_text("")
+        if self._spawn_process(["llm-router"], self.state_dir / "llama.pid", self.state_dir / "llama.log"):
+            (self.state_dir / "active.txt").write_text("ROUTER", encoding="utf-8")
+            self.set_status("Starting llama-server in multi-model router mode...")
+            self.refresh_models()
+
+    def _on_stop_llm(self, *_):
+        self._stop_process(self.state_dir / "llama.pid")
+        (self.state_dir / "active.txt").unlink(missing_ok=True)
+        self.set_status("Stopped llama-server.")
+        self.refresh_models()
+
+    def _on_service_switch(self, switch: Gtk.Switch, _pspec, key: str):
+        if self._syncing_switches:
+            return
+        svc = self.service_defs[key]
+        label = svc["label"].get_text()
+        if switch.get_active():
+            if is_port_in_use(svc["port"]):
+                self.set_status(f"Warning: Port {svc['port']} ({label}) is already in use.")
+                return
+            if key in self.log_views:
+                self.log_views[key]["offset"] = 0
+                self.log_views[key]["buffer"].set_text("")
+            if self._spawn_process(svc["cmd"], svc["pid"], svc["log"]):
+                self.set_status(f"Started {label} (port {svc['port']}).")
+            else:
+                self._syncing_switches = True
+                switch.set_active(False)
+                self._syncing_switches = False
         else:
-            stop_proc(pf)
+            self._stop_process(svc["pid"])
+            self.set_status(f"Stopped {label}.")
 
-    # --- Signal-Handler (gebunden über .ui) ---
-    def on_window_destroy(self, *_):
-        Gtk.main_quit()
+    def _on_open_browser(self, *_):
+        port = int(self.services_cfg.get("webui", {}).get("port", 3000))
+        webbrowser.open("http://localhost(.)".replace("(.)", f":{port}"))
 
-    def on_model_selected(self, selection):
-        model, it = selection.get_selected()
-        if not it:
-            return
-        self.selected_model = model[it][1]
-        cf = MODELS_DIR / self.selected_model / "model.conf"
-        buf = self.tv_conf.get_buffer()
-        buf.set_text(cf.read_text() if cf.exists() else f'DESCRIPTION="{self.selected_model}"\nCTX_SIZE=65536\nTEMP=0.6\nTOP_P=0.95\nCACHE_REUSE=256\n')
+    def _on_open_config(self, *_):
+        cfg_path = llm_config.ensure_config()
+        subprocess.Popen(["xdg-open", str(cfg_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def on_model_activated(self, *_):
-        self.on_start_clicked()
+    def _on_jump_bottom(self, *_):
+        notebook: Gtk.Notebook = self.builder.get_object("log_notebook")
+        idx = notebook.get_current_page()
+        keys = list(self.log_views.keys())
+        if 0 <= idx and idx < len(keys):
+            info = self.log_views[keys[idx]]
+            info["textview"].scroll_to_iter(info["buffer"].get_end_iter(), 0.0, False, 0.0, 1.0)
 
-    def on_start_clicked(self, *_):
-        if not self.selected_model:
-            return
-        stop_proc(LLM_PID, LLM_ACT)
-        LLM_LOG.write_text("")
-        p = subprocess.Popen([str(Path.home() / ".local/bin/llm-run"), self.selected_model], stdout=open(LLM_LOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
-        LLM_PID.write_text(str(p.pid))
-        LLM_ACT.write_text(self.selected_model)
-        self.notebook.set_current_page(0)
-        self.refresh_models()
-        self.refresh_status()
+    def _on_clear_log(self, *_):
+        notebook: Gtk.Notebook = self.builder.get_object("log_notebook")
+        idx = notebook.get_current_page()
+        keys = list(self.log_views.keys())
+        if 0 <= idx and idx < len(keys):
+            self.log_views[keys[idx]]["buffer"].set_text("")
 
-    def on_router_clicked(self, *_):
-        stop_proc(LLM_PID, LLM_ACT)
-        LLM_LOG.write_text("")
-        p = subprocess.Popen([str(Path.home() / ".local/bin/llm-router")], stdout=open(LLM_LOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
-        LLM_PID.write_text(str(p.pid))
-        LLM_ACT.write_text("ROUTER (OpenWebUI)")
-        self.notebook.set_current_page(0)
-        self.refresh_models()
-        self.refresh_status()
+    def _update_logs_incremental(self):
+        autoscroll = self.builder.get_object("chk_autoscroll").get_active()
+        for info in self.log_views.values():
+            path: Path = info["path"]
+            if not path.exists():
+                continue
+            size = path.stat().st_size
+            if size < info["offset"]:
+                info["offset"] = 0
+                info["buffer"].set_text("")
+            if size == info["offset"]:
+                continue
 
-    def on_stop_clicked(self, *_):
-        stop_proc(LLM_PID, LLM_ACT)
-        with open(LLM_LOG, "a") as f:
-            f.write("\n--- LLM-Server gestoppt ---\n")
-        self.refresh_models()
-        self.refresh_status()
+            vadj = info["scrolled"].get_vadjustment()
+            was_at_bottom = (vadj.get_value() + vadj.get_page_size()) >= (vadj.get_upper() - 24)
 
-    def on_browser_clicked(self, *_):
-        subprocess.Popen(["xdg-open", "http://localhost:3000"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(path, "rb") as f:
+                f.seek(info["offset"])
+                chunk = f.read().decode("utf-8", errors="replace")
+                info["offset"] = f.tell()
 
-    def on_save_conf_clicked(self, *_):
-        if not self.selected_model:
-            return
-        cf = MODELS_DIR / self.selected_model / "model.conf"
-        buf = self.tv_conf.get_buffer()
-        cf.write_text(buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True))
-        self.refresh_models()
+            buf: Gtk.TextBuffer = info["buffer"]
+            buf.insert(buf.get_end_iter(), chunk)
 
-    def on_sw_webui_toggled(self, sw, _):
-        self._toggle_service(sw, WEB_PID, WEB_LOG, ["open-webui", "serve", "--port", "3000"])
+            if autoscroll and was_at_bottom:
+                GLib.idle_add(
+                    lambda tv=info["textview"], b=buf: tv.scroll_to_iter(b.get_end_iter(), 0.0, False, 0.0, 1.0) and False
+                )
 
-    def on_sw_whisper_toggled(self, sw, _):
-        self._toggle_service(sw, WHI_PID, WHI_LOG, [str(Path.home() / ".local/bin/whisper-run")])
+    def poll_status(self) -> bool:
+        llm_pid = is_pid_running(self.state_dir / "llama.pid")
+        active_file = self.state_dir / "active.txt"
+        active_name = active_file.read_text(encoding="utf-8").strip() if active_file.exists() else "Unknown"
+        port = int(self.llama_cfg.get("port", 8080))
 
-    def on_sw_tts_toggled(self, sw, _):
-        self._toggle_service(sw, TTS_PID, TTS_LOG, [str(Path.home() / ".local/bin/tts-run")])
+        if llm_pid is not None:
+            self.lbl_llm_status.set_text(f"LLM: Running ({active_name}) • :{port}")
+        elif is_port_in_use(port):
+            self.lbl_llm_status.set_text(f"LLM: External process on :{port}")
+        else:
+            self.lbl_llm_status.set_text("LLM: Stopped")
 
-    def on_sw_search_toggled(self, sw, _):
-        self._toggle_service(sw, SEA_PID, SEA_LOG, [str(Path.home() / ".local/bin/websearch-run")])
+        self._syncing_switches = True
+        for key, svc in self.service_defs.items():
+            if not svc["box"].get_visible():
+                continue
+            running = is_pid_running(svc["pid"]) is not None or is_port_in_use(svc["port"])
+            if svc["switch"].get_active() != running:
+                svc["switch"].set_active(running)
+        self._syncing_switches = False
 
-    def refresh_status(self):
-        self.updating_ui = True
-        act = LLM_ACT.read_text().strip() if check_pid(LLM_PID, LLM_ACT) and LLM_ACT.exists() else None
-        self.lbl_llm_status.set_markup(
-            f"<b>LLM-Server:</b> <span foreground='#2ec27e'>● {act}</span>" if act else "<b>LLM-Server:</b> <span foreground='#e01b24'>● Gestoppt</span>"
-        )
-        self.sw_webui.set_active(bool(check_pid(WEB_PID)))
-        self.sw_whisper.set_active(bool(check_pid(WHI_PID)))
-        self.sw_tts.set_active(bool(check_pid(TTS_PID)))
-        self.sw_search.set_active(bool(check_pid(SEA_PID)))
-        self.updating_ui = False
-
-        ru, rt, gu, gt = get_mem()
-        if rt > 0:
-            self.bar_ram.set_fraction(min(1.0, ru / rt))
-            self.bar_ram.set_text(f"RAM: {ru:.1f} / {rt:.1f} GiB")
-        if gt > 0:
-            self.bar_gtt.set_fraction(min(1.0, gu / gt))
-            self.bar_gtt.set_text(f"GPU GTT: {gu:.1f} / {gt:.1f} GiB")
-
-        for buf, sc, lf in self.logs:
-            txt = "\n".join(lf.read_text(errors="replace").splitlines()[-80:]) if lf.exists() else "(Keine Logs)"
-            if buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True) != txt:
-                buf.set_text(txt)
-                adj = sc.get_vadjustment()
-                adj.set_value(adj.get_upper())
+        self._update_logs_incremental()
         return True
 
 
-if __name__ == "__main__":
-    builder = Gtk.Builder.new_from_file(str(UI_FILE))
-    ctrl = LLMController(builder)
-    builder.connect_signals(ctrl)
-    ctrl.window.show_all()
+def main():
+    app = LLMControlCenter()
+    app.window.show_all()
+    for key, svc in app.service_defs.items():
+        svc["box"].set_visible(bool(app.services_cfg.get(key, {}).get("enabled", True)))
+    app.builder.get_object("btn_open_webui").set_visible(bool(app.services_cfg.get("webui", {}).get("enabled", True)))
     Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

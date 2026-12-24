@@ -35,6 +35,66 @@ def format_bytes(num_bytes: int) -> str:
     return f"{num_bytes:.1f} PB"
 
 
+def read_memory_stats() -> dict:
+    """Return detailed memory stats in bytes including RAM, GPU VRAM/GTT, OS reserve, and Swap."""
+    meminfo = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                meminfo[parts[0].rstrip(":")] = int(parts[1]) * 1024
+    except OSError:
+        pass
+    ram_total = meminfo.get("MemTotal", 0)
+    ram_avail = meminfo.get("MemAvailable", 0)
+    raw_ram_used = max(0, ram_total - ram_avail)
+    swap_total = meminfo.get("SwapTotal", 0)
+    swap_free = meminfo.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free)
+
+    vram_used = vram_total = gtt_used = gtt_total = 0
+    drm = Path("/sys/class/drm")
+    if drm.exists():
+        for dev in sorted(drm.glob("card*/device")):
+            vu, vt = dev / "mem_info_vram_used", dev / "mem_info_vram_total"
+            gu, gt = dev / "mem_info_gtt_used", dev / "mem_info_gtt_total"
+            if vu.exists() and vt.exists():
+                try:
+                    vram_used += int(vu.read_text().strip())
+                    vram_total += int(vt.read_text().strip())
+                    if gu.exists() and gt.exists():
+                        gtt_used += int(gu.read_text().strip())
+                        gtt_total += int(gt.read_text().strip())
+                except (ValueError, OSError):
+                    pass
+
+    has_gpu = vram_total > 0
+    gpu_used = (vram_used + gtt_used) if (has_gpu and gtt_total > 0) else vram_used
+    gpu_total = max(vram_total, gtt_total) if (has_gpu and gtt_total > 0) else vram_total
+    is_uma = has_gpu and (gpu_total >= ram_total * 0.75)
+
+    if is_uma:
+        sys_ram_used = max(0, raw_ram_used - gpu_used)
+        os_reserve = max(0, ram_total - gpu_total)
+        free_ram = max(0, ram_total - sys_ram_used - gpu_used - os_reserve)
+    else:
+        sys_ram_used = raw_ram_used
+        os_reserve = 0
+        free_ram = max(0, ram_total - sys_ram_used)
+
+    return {
+        "ram_total": ram_total,
+        "sys_ram_used": sys_ram_used,
+        "free_ram": free_ram,
+        "os_reserve": os_reserve,
+        "has_gpu": has_gpu,
+        "is_uma": is_uma,
+        "gpu_used": gpu_used,
+        "gpu_total": gpu_total,
+        "swap_used": swap_used,
+        "swap_total": swap_total,
+    }
+
 def is_pid_running(pid_file: Path) -> int | None:
     if not pid_file.exists():
         return None
@@ -68,7 +128,7 @@ class LLMControlCenter:
         self.log_views: dict[str, dict] = {}
 
         css = Gtk.CssProvider()
-        css.load_from_data(b"#log_view { font-family: monospace; font-size: 9pt; }")
+        css.load_from_data(b"#log_view { font-family: monospace; font-size: 9pt; }\n#webui_link_btn { background-color: alpha(currentColor, 0.08); border-radius: 5px; padding: 2px 8px; }\n#webui_link_btn:hover { background-color: alpha(currentColor, 0.15); }")
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(),
             css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
@@ -76,7 +136,11 @@ class LLMControlCenter:
         self.builder = Gtk.Builder.new_from_file(str(UI_FILE))
         self.window: Gtk.ApplicationWindow = self.builder.get_object("main_window")
         self.window.set_title(gen.get("window_title", "LLM Control Center"))
-        self.window.connect("destroy", Gtk.main_quit)
+        self.gui_pid_file = self.state_dir / "gui.pid"
+        self.gui_pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(lambda: self.window.present() and False))
+        self.window.connect("delete-event", self._on_window_delete)
+        self.window.connect("destroy", self._on_window_destroy)
 
         self.models_store: Gtk.ListStore = self.builder.get_object("models_store")
         self.models_tree: Gtk.TreeView = self.builder.get_object("models_tree")
@@ -85,14 +149,114 @@ class LLMControlCenter:
         self.lbl_models_path: Gtk.Label = self.builder.get_object("lbl_models_path")
         self.lbl_models_path.set_text(f"Models: {self.models_dir}")
 
+        for fr_id in ("frame_conf", "frame_services"):
+            lw = self.builder.get_object(fr_id).get_label_widget()
+            if lw:
+                lw.set_markup(f"<b>{lw.get_text()}</b>")
         self._setup_tree_columns()
         self._setup_services()
         self._setup_log_tabs()
         self._connect_signals()
 
+        self.mem_stats = read_memory_stats()
+        self.mem_da = self.builder.get_object("mem_drawing_area")
+        self.mem_da.connect("draw", self._on_draw_memory)
         self.refresh_models()
         self.poll_status()
         GLib.timeout_add(self.refresh_ms, self.poll_status)
+
+    def _apply_service_states(self):
+        for key, svc in self.service_defs.items():
+            scfg = self.services_cfg.get(key, {})
+            enabled = bool(scfg.get("enabled", True))
+            svc["box"].set_visible(True)
+            svc["box"].set_sensitive(enabled)
+            if "label" in scfg:
+                (svc["label"].set_label(str(scfg["label"])) if hasattr(svc["label"], "set_label") else svc["label"].set_text(str(scfg["label"])))
+            if "port" in scfg:
+                svc["port"] = int(scfg["port"])
+            if enabled:
+                svc["box"].set_tooltip_text(f"Port {svc['port']}")
+            else:
+                svc["box"].set_tooltip_text("Disabled in ~/.config/llm-gui/config.toml")
+                self._syncing_switches = True
+                svc["switch"].set_active(False)
+                self._syncing_switches = False
+        webui_on = bool(self.services_cfg.get("webui", {}).get("enabled", True))
+        btn_web = self.builder.get_object("btn_open_webui")
+        btn_web.set_visible(True)
+        btn_web.set_sensitive(webui_on)
+        webui_port = self.service_defs["webui"]["port"]
+        btn_web.set_tooltip_text(f"Open WebUI in default browser (Port {webui_port})" if webui_on else "Disabled in ~/.config/llm-gui/config.toml")
+
+    def _check_config_error(self, on_reload: bool = False):
+        err = getattr(llm_config, "LAST_ERROR", None)
+        if err:
+            self.set_status("Config error — see dialog for details.")
+            note = (
+                "Previous valid configuration remains active. Fix the file and click Reload."
+                if on_reload
+                else "Fallback defaults are active. Fix the file and click Reload."
+            )
+            dlg = Gtk.MessageDialog(
+                transient_for=self.window,
+                flags=0,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK,
+                text="Configuration Error (config.toml)",
+            )
+            dlg.format_secondary_text(f"{err}\n\n{note}")
+            dlg.run()
+            dlg.destroy()
+
+    def _get_running_items(self) -> list[str]:
+        running = []
+        if is_pid_running(self.state_dir / "llama.pid") is not None:
+            act = (self.state_dir / "active.txt").read_text(encoding="utf-8").strip() if (self.state_dir / "active.txt").exists() else "llama-server"
+            running.append(f"LLM ({act})")
+        for key, svc in self.service_defs.items():
+            if is_pid_running(svc["pid"]) is not None:
+                lbl = svc["label"].get_label() if hasattr(svc["label"], "get_label") else svc["label"].get_text()
+                running.append(lbl)
+        return running
+
+    def _stop_all_managed(self):
+        self._stop_process(self.state_dir / "llama.pid")
+        (self.state_dir / "active.txt").unlink(missing_ok=True)
+        for svc in self.service_defs.values():
+            self._stop_process(svc["pid"])
+
+    def _on_window_delete(self, *_):
+        # Only warn if tray is NOT running (otherwise tray keeps supervising the services)
+        if not self._is_tray_running():
+            active = self._get_running_items()
+            if active:
+                dlg = Gtk.MessageDialog(
+                    transient_for=self.window,
+                    flags=0,
+                    message_type=Gtk.MessageType.WARNING,
+                    buttons=Gtk.ButtonsType.NONE,
+                    text="Services Still Running",
+                )
+                dlg.format_secondary_text(
+                    "The following managed processes are still running in the background:\n\n• "
+                    + "\n• ".join(active)
+                )
+                dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+                dlg.add_button("Keep Running & Quit", Gtk.ResponseType.NO)
+                btn_stop = dlg.add_button("Stop All & Quit", Gtk.ResponseType.YES)
+                btn_stop.get_style_context().add_class("destructive-action")
+                resp = dlg.run()
+                dlg.destroy()
+                if resp == Gtk.ResponseType.YES:
+                    self._stop_all_managed()
+                elif resp != Gtk.ResponseType.NO:
+                    return True
+        return False
+
+    def _on_window_destroy(self, *_):
+        self.gui_pid_file.unlink(missing_ok=True)
+        Gtk.main_quit()
 
     def set_status(self, message: str):
         self.lbl_status_msg.set_text(message)
@@ -123,7 +287,7 @@ class LLMControlCenter:
         self.service_defs = {
             "webui": {
                 "box": self.builder.get_object("box_svc_webui"),
-                "label": self.builder.get_object("lbl_svc_webui"),
+                "label": self.builder.get_object("btn_open_webui"),
                 "switch": self.builder.get_object("sw_webui"),
                 "pid": self.state_dir / "webui.pid",
                 "log": self.state_dir / "webui.log",
@@ -159,11 +323,14 @@ class LLMControlCenter:
             },
         }
         for key, svc in self.service_defs.items():
-            scfg = self.services_cfg.get(key, {})
-            svc["box"].set_visible(bool(scfg.get("enabled", True)))
-            if "label" in scfg:
-                svc["label"].set_text(str(scfg["label"]))
             svc["switch"].connect("notify::active", self._on_service_switch, key)
+        self._apply_service_states()
+        sg_left = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        sg_left.add_widget(self.builder.get_object("lbl_svc_tts"))
+        sg_left.add_widget(self.builder.get_object("btn_open_webui"))
+        sg_right = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        sg_right.add_widget(self.builder.get_object("lbl_svc_whisper"))
+        sg_right.add_widget(self.builder.get_object("lbl_svc_searxng"))
 
     def _setup_log_tabs(self):
         notebook: Gtk.Notebook = self.builder.get_object("log_notebook")
@@ -197,12 +364,21 @@ class LLMControlCenter:
         self.builder.get_object("btn_start_single").connect("clicked", self._on_start_single)
         self.builder.get_object("btn_start_router").connect("clicked", self._on_start_router)
         self.builder.get_object("btn_stop_llm").connect("clicked", self._on_stop_llm)
-        self.builder.get_object("btn_refresh").connect("clicked", lambda *_: self.refresh_models())
+        btn_ref = self.builder.get_object("btn_refresh")
+        btn_ref.set_label("Reload")
+        btn_ref.set_tooltip_text("Reload config.toml and rescan the models directory")
+        btn_ref.connect("clicked", self._on_refresh)
         self.builder.get_object("btn_save_conf").connect("clicked", self._on_save_conf)
         self.builder.get_object("btn_open_webui").connect("clicked", self._on_open_browser)
         self.builder.get_object("btn_open_config").connect("clicked", self._on_open_config)
+        self._syncing_tray = False
+        chk_tray = self.builder.get_object("chk_tray_icon")
+        chk_tray.connect("toggled", self._on_tray_toggled)
         self.builder.get_object("btn_log_bottom").connect("clicked", self._on_jump_bottom)
-        self.builder.get_object("btn_log_clear").connect("clicked", self._on_clear_log)
+        btn_clr = self.builder.get_object("btn_log_clear")
+        btn_clr.set_label("Clear Log")
+        btn_clr.set_tooltip_text("Truncate the active log file and clear the view")
+        btn_clr.connect("clicked", self._on_clear_log)
 
     def _parse_model_conf(self, conf_path: Path) -> dict:
         data = {
@@ -266,6 +442,28 @@ class LLMControlCenter:
             self.models_tree.get_selection().select_iter(restored_iter)
         elif len(self.models_store) > 0:
             self.models_tree.get_selection().select_iter(self.models_store.get_iter_first())
+
+    def _on_refresh(self, *_):
+        new_cfg = llm_config.load_config()
+        if llm_config.LAST_ERROR:
+            self._check_config_error(on_reload=True)
+            return
+        self.cfg = new_cfg
+        gen = self.cfg.get("general", {})
+        self.models_dir = Path(llm_config.expand(gen.get("models_dir", "~/ai/models")))
+        self.llama_cfg = self.cfg.get("llama", {})
+        self.services_cfg = self.cfg.get("services", {})
+        self.window.set_title(gen.get("window_title", "LLM Control Center"))
+        self.lbl_models_path.set_text(f"Models: {self.models_dir}")
+        self.service_defs["webui"]["cmd"] = shlex.split(
+            self.services_cfg.get("webui", {}).get("command", "open-webui serve --port 3000")
+        )
+        self._apply_service_states()
+        self.refresh_models()
+        if getattr(llm_config, "LAST_ERROR", None):
+            self._check_config_error()
+        else:
+            self.set_status("Reloaded config.toml and refreshed models.")
 
     def _on_model_selected(self, selection: Gtk.TreeSelection):
         model, treeiter = selection.get_selected()
@@ -364,7 +562,7 @@ class LLMControlCenter:
         if self._syncing_switches:
             return
         svc = self.service_defs[key]
-        label = svc["label"].get_text()
+        label = svc["label"].get_label() if hasattr(svc["label"], "get_label") else svc["label"].get_text()
         if switch.get_active():
             if is_port_in_use(svc["port"]):
                 self.set_status(f"Warning: Port {svc['port']} ({label}) is already in use.")
@@ -390,6 +588,120 @@ class LLMControlCenter:
         cfg_path = llm_config.ensure_config()
         subprocess.Popen(["xdg-open", str(cfg_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def _is_tray_running(self) -> bool:
+        return is_pid_running(self.state_dir / "tray.pid") is not None
+
+    def _on_tray_toggled(self, btn: Gtk.CheckButton):
+        if self._syncing_tray:
+            return
+        tray_pid = self.state_dir / "tray.pid"
+        if btn.get_active():
+            if not self._is_tray_running():
+                if shutil.which("llm-tray"):
+                    proc = subprocess.Popen(["llm-tray"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+                    tray_pid.write_text(str(proc.pid), encoding="utf-8")
+                    self.set_status("Started system tray applet.")
+                else:
+                    self._syncing_tray = True
+                    btn.set_active(False)
+                    self._syncing_tray = False
+                    self.set_status("Error: 'llm-tray' not found in PATH.")
+        else:
+            self._stop_process(tray_pid)
+            self.set_status("Stopped system tray applet.")
+
+    def _update_memory_legend(self):
+        st = self.mem_stats
+        lbl = self.builder.get_object("lbl_mem_legend")
+        parts = [f'<span foreground="#3584e4">■</span> RAM: <b>{format_bytes(st["sys_ram_used"])}</b>']
+        if st["has_gpu"]:
+            g_lbl = "VRAM/GTT" if st["is_uma"] else "VRAM"
+            parts.append(f'<span foreground="#9141ac">■</span> {g_lbl}: <b>{format_bytes(st["gpu_used"])}</b>')
+        parts.append(f'<span foreground="#b0b0b4">■</span> Free: <b>{format_bytes(st["free_ram"])}</b>')
+        if st["is_uma"] and st["os_reserve"] > 0:
+            parts.append(f'<span foreground="#5e5c64">■</span> Reserve: {format_bytes(st["os_reserve"])}')
+        if st["swap_total"] > 0:
+            sw_col = "#e01b24" if st["swap_used"] > 64 * 1024 * 1024 else "#ff7800"
+            parts.append(f'<span foreground="{sw_col}">■</span> Swap: <b>{format_bytes(st["swap_used"])}</b>/{format_bytes(st["swap_total"])}')
+        lbl.set_markup("  ".join(parts))
+
+        tt_lines = [
+            f"System RAM: {format_bytes(st['sys_ram_used'])}",
+            f"GPU Memory: {format_bytes(st['gpu_used'])} / {format_bytes(st['gpu_total'])}",
+            f"Free Fast RAM: {format_bytes(st['free_ram'])}",
+        ]
+        if st["os_reserve"] > 0:
+            tt_lines.append(f"OS Reserved RAM: {format_bytes(st['os_reserve'])}")
+        if st["swap_total"] > 0:
+            tt_lines.append(f"Swap: {format_bytes(st['swap_used'])} / {format_bytes(st['swap_total'])}")
+        self.mem_da.set_tooltip_text("\n".join(tt_lines))
+
+    def _on_draw_memory(self, widget: Gtk.DrawingArea, cr):
+        st = self.mem_stats
+        w = widget.get_allocated_width()
+        h = widget.get_allocated_height()
+        if w <= 2 or h <= 2:
+            return False
+
+        # Background track
+        cr.set_source_rgba(0.5, 0.5, 0.5, 0.18)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+
+        if st["is_uma"]:
+            total = st["ram_total"] + st["swap_used"]
+            if total <= 0:
+                return False
+            segments = [
+                (st["sys_ram_used"], (0.21, 0.52, 0.89, 0.90)),  # Blue: System RAM
+                (st["gpu_used"], (0.57, 0.25, 0.67, 0.90)),      # Purple: VRAM/GTT
+                (st["free_ram"], (0.69, 0.69, 0.71, 0.30)),      # Light Grey: Free RAM
+                (st["os_reserve"], (0.37, 0.36, 0.39, 0.55)),    # Dark Grey: OS Reserve
+                (st["swap_used"], (0.90, 0.11, 0.14, 0.95)),     # Red: Used Swap (OOM warning!)
+            ]
+            x = 0.0
+            for val, rgba in segments:
+                if val <= 0:
+                    continue
+                seg_w = (val / total) * w
+                cr.set_source_rgba(*rgba)
+                cr.rectangle(x, 0, seg_w, h)
+                cr.fill()
+                x += seg_w
+        else:
+            # Dedicated GPU: split bar horizontally (left 65% RAM+Swap, right 35% Dedicated VRAM)
+            ram_pool = st["ram_total"] + st["swap_used"]
+            left_w = w * 0.63 if st["has_gpu"] else w
+            if ram_pool > 0:
+                x = 0.0
+                for val, rgba in [
+                    (st["sys_ram_used"], (0.21, 0.52, 0.89, 0.90)),
+                    (st["free_ram"], (0.69, 0.69, 0.71, 0.30)),
+                    (st["swap_used"], (0.90, 0.11, 0.14, 0.95)),
+                ]:
+                    if val > 0:
+                        sw = (val / ram_pool) * left_w
+                        cr.set_source_rgba(*rgba)
+                        cr.rectangle(x, 0, sw, h)
+                        cr.fill()
+                        x += sw
+            if st["has_gpu"] and st["gpu_total"] > 0:
+                rx = w * 0.65
+                rw = w * 0.35
+                cr.set_source_rgba(0.5, 0.5, 0.5, 0.18)
+                cr.rectangle(rx, 0, rw, h)
+                cr.fill()
+                cr.set_source_rgba(0.57, 0.25, 0.67, 0.90)
+                cr.rectangle(rx, 0, min(1.0, st["gpu_used"] / st["gpu_total"]) * rw, h)
+                cr.fill()
+
+        # Subtle border around bar
+        cr.set_source_rgba(0.5, 0.5, 0.5, 0.45)
+        cr.set_line_width(1.0)
+        cr.rectangle(0.5, 0.5, w - 1, h - 1)
+        cr.stroke()
+        return False
+
     def _on_jump_bottom(self, *_):
         notebook: Gtk.Notebook = self.builder.get_object("log_notebook")
         idx = notebook.get_current_page()
@@ -403,7 +715,11 @@ class LLMControlCenter:
         idx = notebook.get_current_page()
         keys = list(self.log_views.keys())
         if 0 <= idx and idx < len(keys):
-            self.log_views[keys[idx]]["buffer"].set_text("")
+            info = self.log_views[keys[idx]]
+            info["path"].write_text("", encoding="utf-8")
+            info["offset"] = 0
+            info["buffer"].set_text("")
+            self.set_status(f"Cleared {info['path'].name}.")
 
     def _update_logs_incremental(self):
         autoscroll = self.builder.get_object("chk_autoscroll").get_active()
@@ -440,32 +756,377 @@ class LLMControlCenter:
         active_name = active_file.read_text(encoding="utf-8").strip() if active_file.exists() else "Unknown"
         port = int(self.llama_cfg.get("port", 8080))
 
+        btn_stop = self.builder.get_object("btn_stop_llm")
         if llm_pid is not None:
             self.lbl_llm_status.set_text(f"LLM: Running ({active_name}) • :{port}")
+            btn_stop.set_label("Stop Router" if active_name == "ROUTER" else f"Stop {active_name}")
+            btn_stop.set_sensitive(True)
         elif is_port_in_use(port):
             self.lbl_llm_status.set_text(f"LLM: External process on :{port}")
+            btn_stop.set_label("Stop Server")
+            btn_stop.set_sensitive(False)
         else:
             self.lbl_llm_status.set_text("LLM: Stopped")
+            btn_stop.set_label("Stop Server")
+            btn_stop.set_sensitive(False)
 
         self._syncing_switches = True
         for key, svc in self.service_defs.items():
-            if not svc["box"].get_visible():
+            if not svc["box"].get_sensitive():
                 continue
             running = is_pid_running(svc["pid"]) is not None or is_port_in_use(svc["port"])
             if svc["switch"].get_active() != running:
                 svc["switch"].set_active(running)
         self._syncing_switches = False
 
+        self.mem_stats = read_memory_stats()
+        self._update_memory_legend()
+        self.mem_da.queue_draw()
+
+        chk_tray = self.builder.get_object("chk_tray_icon")
+        chk_tray.connect("toggled", self._on_tray_toggled)
+        self.builder.get_object("btn_log_bottom").connect("clicked", self._on_jump_bottom)
+        btn_clr = self.builder.get_object("btn_log_clear")
+        btn_clr.set_label("Clear Log")
+        btn_clr.set_tooltip_text("Truncate the active log file and clear the view")
+        btn_clr.connect("clicked", self._on_clear_log)
+
+    def _parse_model_conf(self, conf_path: Path) -> dict:
+        data = {
+            "DESCRIPTION": "",
+            "CTX_SIZE": str(self.llama_cfg.get("default_ctx_size", 32768)),
+            "TEMP": str(self.llama_cfg.get("default_temp", 0.7)),
+            "TOP_P": str(self.llama_cfg.get("default_top_p", 0.9)),
+            "TOP_K": str(self.llama_cfg.get("default_top_k", 40)),
+            "MIN_P": str(self.llama_cfg.get("default_min_p", 0.05)),
+            "CACHE_REUSE": str(self.llama_cfg.get("default_cache_reuse", 256)),
+            "EXTRA_ARGS": "",
+        }
+        if not conf_path.exists():
+            return data
+        for line in conf_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            data[k] = v
+        return data
+
+    def _get_selected_model_name(self) -> str | None:
+        model, treeiter = self.models_tree.get_selection().get_selected()
+        return model[treeiter][0] if treeiter is not None else None
+
+    def refresh_models(self):
+        selected_name = self._get_selected_model_name()
+        active_file = self.state_dir / "active.txt"
+        active_mode = active_file.read_text(encoding="utf-8").strip() if active_file.exists() else ""
+        llm_running = is_pid_running(self.state_dir / "llama.pid") is not None
+
+        self.models_store.clear()
+        if not self.models_dir.exists():
+            self.set_status(f"Models directory not found: {self.models_dir}")
+            return
+
+        restored_iter = None
+        for entry in sorted(self.models_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir():
+                continue
+            ggufs = [f for f in entry.iterdir() if f.is_file() and f.suffix.lower() == ".gguf" and "mmproj" not in f.name.lower()]
+            if not ggufs:
+                continue
+            has_mmproj = any(f.is_file() and f.suffix.lower() == ".gguf" and "mmproj" in f.name.lower() for f in entry.iterdir())
+            total_size = sum(f.stat().st_size for f in entry.iterdir() if f.is_file() and f.suffix.lower() == ".gguf")
+            conf = self._parse_model_conf(entry / "model.conf")
+
+            status = "Active" if (llm_running and active_mode == entry.name) else ("Router" if (llm_running and active_mode == "ROUTER") else "")
+            it = self.models_store.append([
+                entry.name, format_bytes(total_size), conf["CTX_SIZE"],
+                "Yes" if has_mmproj else "-", status, conf["DESCRIPTION"] or entry.name,
+            ])
+            if entry.name == selected_name:
+                restored_iter = it
+
+        if restored_iter is not None:
+            self.models_tree.get_selection().select_iter(restored_iter)
+        elif len(self.models_store) > 0:
+            self.models_tree.get_selection().select_iter(self.models_store.get_iter_first())
+
+    def _on_refresh(self, *_):
+        new_cfg = llm_config.load_config()
+        if llm_config.LAST_ERROR:
+            self._check_config_error(on_reload=True)
+            return
+        self.cfg = new_cfg
+        gen = self.cfg.get("general", {})
+        self.models_dir = Path(llm_config.expand(gen.get("models_dir", "~/ai/models")))
+        self.llama_cfg = self.cfg.get("llama", {})
+        self.services_cfg = self.cfg.get("services", {})
+        self.window.set_title(gen.get("window_title", "LLM Control Center"))
+        self.lbl_models_path.set_text(f"Models: {self.models_dir}")
+        self.service_defs["webui"]["cmd"] = shlex.split(
+            self.services_cfg.get("webui", {}).get("command", "open-webui serve --port 3000")
+        )
+        self._apply_service_states()
+        self.refresh_models()
+        if getattr(llm_config, "LAST_ERROR", None):
+            self._check_config_error()
+        else:
+            self.set_status("Reloaded config.toml and refreshed models.")
+
+    def _on_model_selected(self, selection: Gtk.TreeSelection):
+        model, treeiter = selection.get_selected()
+        if treeiter is None:
+            return
+        name = model[treeiter][0]
+        conf = self._parse_model_conf(self.models_dir / name / "model.conf")
+        self.builder.get_object("ent_description").set_text(conf["DESCRIPTION"])
+        self.builder.get_object("ent_ctx_size").set_text(conf["CTX_SIZE"])
+        self.builder.get_object("ent_cache_reuse").set_text(conf["CACHE_REUSE"])
+        self.builder.get_object("ent_temp").set_text(conf["TEMP"])
+        self.builder.get_object("ent_top_p").set_text(conf["TOP_P"])
+        self.builder.get_object("ent_top_k").set_text(conf["TOP_K"])
+        self.builder.get_object("ent_min_p").set_text(conf["MIN_P"])
+        self.builder.get_object("ent_extra_args").set_text(conf["EXTRA_ARGS"])
+
+    def _on_save_conf(self, *_):
+        name = self._get_selected_model_name()
+        if not name:
+            self.set_status("No model selected.")
+            return
+        conf_path = self.models_dir / name / "model.conf"
+        fields = {
+            "DESCRIPTION": self.builder.get_object("ent_description").get_text().strip(),
+            "CTX_SIZE": self.builder.get_object("ent_ctx_size").get_text().strip(),
+            "TEMP": self.builder.get_object("ent_temp").get_text().strip(),
+            "TOP_P": self.builder.get_object("ent_top_p").get_text().strip(),
+            "TOP_K": self.builder.get_object("ent_top_k").get_text().strip(),
+            "MIN_P": self.builder.get_object("ent_min_p").get_text().strip(),
+            "CACHE_REUSE": self.builder.get_object("ent_cache_reuse").get_text().strip(),
+            "EXTRA_ARGS": self.builder.get_object("ent_extra_args").get_text().strip(),
+        }
+        lines = [f"{k}={shlex.quote(v)}" for k, v in fields.items()]
+        conf_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.refresh_models()
+        self.set_status(f"Saved model.conf for '{name}'.")
+
+    def _spawn_process(self, cmd: list[str], pid_file: Path, log_file: Path) -> bool:
+        if not shutil.which(cmd[0]) and not Path(cmd[0]).exists():
+            self.set_status(f"Error: Executable '{cmd[0]}' not found in PATH.")
+            return False
+        log_file.write_text("", encoding="utf-8")
+        with open(log_file, "ab") as lf:
+            proc = subprocess.Popen(
+                cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True
+            )
+        pid_file.write_text(str(proc.pid), encoding="utf-8")
+        return True
+
+    def _stop_process(self, pid_file: Path):
+        pid = is_pid_running(pid_file)
+        if pid is not None:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        pid_file.unlink(missing_ok=True)
+
+    def _on_start_single(self, *_):
+        name = self._get_selected_model_name()
+        if not name:
+            self.set_status("Select a model from the list first.")
+            return
+        self._on_stop_llm()
+        port = int(self.llama_cfg.get("port", 8080))
+        if is_port_in_use(port):
+            self.set_status(f"Warning: Port {port} is already occupied by an external process.")
+            return
+        self.log_views["llama"]["offset"] = 0
+        self.log_views["llama"]["buffer"].set_text("")
+        if self._spawn_process(["llm-run", name], self.state_dir / "llama.pid", self.state_dir / "llama.log"):
+            (self.state_dir / "active.txt").write_text(name, encoding="utf-8")
+            self.set_status(f"Starting llama-server with model '{name}'...")
+            self.refresh_models()
+
+    def _on_start_router(self, *_):
+        self._on_stop_llm()
+        port = int(self.llama_cfg.get("port", 8080))
+        if is_port_in_use(port):
+            self.set_status(f"Warning: Port {port} is already occupied by an external process.")
+            return
+        self.log_views["llama"]["offset"] = 0
+        self.log_views["llama"]["buffer"].set_text("")
+        if self._spawn_process(["llm-router"], self.state_dir / "llama.pid", self.state_dir / "llama.log"):
+            (self.state_dir / "active.txt").write_text("ROUTER", encoding="utf-8")
+            self.set_status("Starting llama-server in multi-model router mode...")
+            self.refresh_models()
+
+    def _on_stop_llm(self, *_):
+        self._stop_process(self.state_dir / "llama.pid")
+        (self.state_dir / "active.txt").unlink(missing_ok=True)
+        self.set_status("Stopped llama-server.")
+        self.refresh_models()
+
+    def _on_service_switch(self, switch: Gtk.Switch, _pspec, key: str):
+        if self._syncing_switches:
+            return
+        svc = self.service_defs[key]
+        label = svc["label"].get_label() if hasattr(svc["label"], "get_label") else svc["label"].get_text()
+        if switch.get_active():
+            if is_port_in_use(svc["port"]):
+                self.set_status(f"Warning: Port {svc['port']} ({label}) is already in use.")
+                return
+            if key in self.log_views:
+                self.log_views[key]["offset"] = 0
+                self.log_views[key]["buffer"].set_text("")
+            if self._spawn_process(svc["cmd"], svc["pid"], svc["log"]):
+                self.set_status(f"Started {label} (port {svc['port']}).")
+            else:
+                self._syncing_switches = True
+                switch.set_active(False)
+                self._syncing_switches = False
+        else:
+            self._stop_process(svc["pid"])
+            self.set_status(f"Stopped {label}.")
+
+    def _on_open_browser(self, *_):
+        port = int(self.services_cfg.get("webui", {}).get("port", 3000))
+        webbrowser.open("http://localhost(.)".replace("(.)", f":{port}"))
+
+    def _on_open_config(self, *_):
+        cfg_path = llm_config.ensure_config()
+        subprocess.Popen(["xdg-open", str(cfg_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _is_tray_running(self) -> bool:
+        return is_pid_running(self.state_dir / "tray.pid") is not None
+
+    def _on_tray_toggled(self, btn: Gtk.CheckButton):
+        if self._syncing_tray:
+            return
+        tray_pid = self.state_dir / "tray.pid"
+        if btn.get_active():
+            if not self._is_tray_running():
+                if shutil.which("llm-tray"):
+                    proc = subprocess.Popen(["llm-tray"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+                    tray_pid.write_text(str(proc.pid), encoding="utf-8")
+                    self.set_status("Started system tray applet.")
+                else:
+                    self._syncing_tray = True
+                    btn.set_active(False)
+                    self._syncing_tray = False
+                    self.set_status("Error: 'llm-tray' not found in PATH.")
+        else:
+            self._stop_process(tray_pid)
+            self.set_status("Stopped system tray applet.")
+
+    def _on_jump_bottom(self, *_):
+        notebook: Gtk.Notebook = self.builder.get_object("log_notebook")
+        idx = notebook.get_current_page()
+        keys = list(self.log_views.keys())
+        if 0 <= idx and idx < len(keys):
+            info = self.log_views[keys[idx]]
+            info["textview"].scroll_to_iter(info["buffer"].get_end_iter(), 0.0, False, 0.0, 1.0)
+
+    def _on_clear_log(self, *_):
+        notebook: Gtk.Notebook = self.builder.get_object("log_notebook")
+        idx = notebook.get_current_page()
+        keys = list(self.log_views.keys())
+        if 0 <= idx and idx < len(keys):
+            info = self.log_views[keys[idx]]
+            info["path"].write_text("", encoding="utf-8")
+            info["offset"] = 0
+            info["buffer"].set_text("")
+            self.set_status(f"Cleared {info['path'].name}.")
+
+    def _update_logs_incremental(self):
+        autoscroll = self.builder.get_object("chk_autoscroll").get_active()
+        for info in self.log_views.values():
+            path: Path = info["path"]
+            if not path.exists():
+                continue
+            size = path.stat().st_size
+            if size < info["offset"]:
+                info["offset"] = 0
+                info["buffer"].set_text("")
+            if size == info["offset"]:
+                continue
+
+            vadj = info["scrolled"].get_vadjustment()
+            was_at_bottom = (vadj.get_value() + vadj.get_page_size()) >= (vadj.get_upper() - 24)
+
+            with open(path, "rb") as f:
+                f.seek(info["offset"])
+                chunk = f.read().decode("utf-8", errors="replace")
+                info["offset"] = f.tell()
+
+            buf: Gtk.TextBuffer = info["buffer"]
+            buf.insert(buf.get_end_iter(), chunk)
+
+            if autoscroll and was_at_bottom:
+                GLib.idle_add(
+                    lambda tv=info["textview"], b=buf: tv.scroll_to_iter(b.get_end_iter(), 0.0, False, 0.0, 1.0) and False
+                )
+
+    def poll_status(self) -> bool:
+        llm_pid = is_pid_running(self.state_dir / "llama.pid")
+        active_file = self.state_dir / "active.txt"
+        active_name = active_file.read_text(encoding="utf-8").strip() if active_file.exists() else "Unknown"
+        port = int(self.llama_cfg.get("port", 8080))
+
+        btn_stop = self.builder.get_object("btn_stop_llm")
+        if llm_pid is not None:
+            self.lbl_llm_status.set_text(f"LLM: Running ({active_name}) • :{port}")
+            btn_stop.set_label("Stop Router" if active_name == "ROUTER" else f"Stop {active_name}")
+            btn_stop.set_sensitive(True)
+        elif is_port_in_use(port):
+            self.lbl_llm_status.set_text(f"LLM: External process on :{port}")
+            btn_stop.set_label("Stop Server")
+            btn_stop.set_sensitive(False)
+        else:
+            self.lbl_llm_status.set_text("LLM: Stopped")
+            btn_stop.set_label("Stop Server")
+            btn_stop.set_sensitive(False)
+
+        self._syncing_switches = True
+        for key, svc in self.service_defs.items():
+            if not svc["box"].get_sensitive():
+                continue
+            running = is_pid_running(svc["pid"]) is not None or is_port_in_use(svc["port"])
+            if svc["switch"].get_active() != running:
+                svc["switch"].set_active(running)
+        self._syncing_switches = False
+
+        self.mem_stats = read_memory_stats()
+        self._update_memory_legend()
+        self.mem_da.queue_draw()
+
+        chk_tray = self.builder.get_object("chk_tray_icon")
+        tray_on = self._is_tray_running()
+        if chk_tray.get_active() != tray_on:
+            self._syncing_tray = True
+            chk_tray.set_active(tray_on)
+            self._syncing_tray = False
+
         self._update_logs_incremental()
         return True
 
 
 def main():
+    cfg = llm_config.load_config()
+    state_dir = Path(llm_config.expand(cfg.get("general", {}).get("state_dir", "~/.local/state/llm-ui")))
+    existing_pid = is_pid_running(state_dir / "gui.pid")
+    if existing_pid is not None:
+        try:
+            os.kill(existing_pid, signal.SIGUSR1)
+            return
+        except OSError:
+            pass
     app = LLMControlCenter()
     app.window.show_all()
-    for key, svc in app.service_defs.items():
-        svc["box"].set_visible(bool(app.services_cfg.get(key, {}).get("enabled", True)))
-    app.builder.get_object("btn_open_webui").set_visible(bool(app.services_cfg.get("webui", {}).get("enabled", True)))
+    app._apply_service_states()
+    app._check_config_error()
     Gtk.main()
 
 

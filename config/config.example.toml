@@ -29,7 +29,7 @@ command = "open-webui serve --port 3000"
 
 [services.whisper]
 enabled = true
-label = "Whisper STT"
+label = "Whisper Speech-to-Text"
 port = 8081
 binary = "whisper-server"
 host = "0.0.0.0"
@@ -39,7 +39,7 @@ extra_args = "-fa"
 
 [services.tts]
 enabled = true
-label = "Piper TTS"
+label = "Piper Text-to-Speech"
 port = 8082
 host = "127.0.0.1"
 python_bin = "~/.local/share/uv/tools/piper-tts/bin/python"

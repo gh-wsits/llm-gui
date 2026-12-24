@@ -4,13 +4,16 @@ A lightweight, native **GTK3 Control Center** for managing local `llama.cpp` mod
 
 Built with strict separation between declarative UI (`ui/llm-gui.ui`) and Python controller logic (`bin/llm-gui`), requiring **zero external Python packages** beyond standard `PyGObject` (`python-gobject` + `gtk3`).
 
+![LLM Control Center Screenshot](docs/screenshot.png)
+
 ## Features
 
 * **Single-Model & Multi-Model Router Modes:** Launch `llama-server` with a single model (`llm-run`) or dynamically switch between all models via `--models-preset` (`llm-router`), including automatic `*mmproj*.gguf` Vision projector detection.
 * **Per-Model Configuration (`model.conf`):** Edit and save `CTX_SIZE`, `TEMP`, `TOP_P`, `TOP_K`, `MIN_P`, `CACHE_REUSE`, descriptions, and custom `EXTRA_ARGS` directly in the UI.
 * **Companion Service Toggles:** Start/stop **Open WebUI**, **whisper.cpp** (`whisper-server`), **Piper TTS** (with automatic sentence-level language switching via `lingua`), and **SearXNG**. Unused services can be hidden in `config.toml`.
 * **Incremental Live Logs:** Dedicated log tabs per service with incremental byte-offset reading, smart auto-follow (pauses automatically when scrolling up), and word wrapping.
-* **System Tray Applet (`llm-tray`):** Quick-toggle services and router mode from your desktop tray, synchronized via shared state files.
+* **Unified Memory & Swap Bar:** GParted-style segmented memory bar tracking System RAM, GPU VRAM/GTT (with AMD UMA/Strix Halo support), OS reserve, and active Swap usage.
+* **System Tray Applet (`llm-tray`):** Toggle directly from the UI (`Tray Icon`), quick-switch services from your tray, and get a safety prompt before closing the last active monitor while models or services are still running.
 * **Centralized Configuration:** All paths, ports, defaults, and service commands live in `~/.config/llm-gui/config.toml` (auto-created on first launch).
 
 ## Requirements

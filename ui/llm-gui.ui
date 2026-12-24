@@ -13,8 +13,8 @@
   </object>
   <object class="GtkApplicationWindow" id="main_window">
     <property name="title">LLM Control Center</property>
-    <property name="default-width">1280</property>
-    <property name="default-height">840</property>
+    <property name="default-width">1600</property>
+    <property name="default-height">960</property>
     <property name="window-position">center</property>
     <child>
       <object class="GtkBox" id="root_box">
@@ -26,142 +26,27 @@
         <property name="margin-top">10</property>
         <property name="margin-bottom">8</property>
         <child>
-          <object class="GtkBox" id="top_bar">
+          <object class="GtkPaned" id="main_hpaned">
             <property name="visible">True</property>
-            <property name="spacing">12</property>
-            <child>
-              <object class="GtkLabel" id="lbl_llm_status">
-                <property name="visible">True</property>
-                <property name="label">LLM: Stopped</property>
-                <property name="xalign">0</property>
-                <attributes>
-                  <attribute name="weight" value="bold" />
-                </attributes>
-              </object>
-            </child>
-            <child>
-              <object class="GtkSeparator">
-                <property name="visible">True</property>
-                <property name="orientation">vertical</property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkBox" id="services_box">
-                <property name="visible">True</property>
-                <property name="spacing">14</property>
-                <child>
-                  <object class="GtkBox" id="box_svc_webui">
-                    <property name="visible">True</property>
-                    <property name="spacing">6</property>
-                    <child>
-                      <object class="GtkLabel" id="lbl_svc_webui">
-                        <property name="visible">True</property>
-                        <property name="label">Open WebUI</property>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkSwitch" id="sw_webui">
-                        <property name="visible">True</property>
-                        <property name="valign">center</property>
-                      </object>
-                    </child>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkBox" id="box_svc_whisper">
-                    <property name="visible">True</property>
-                    <property name="spacing">6</property>
-                    <child>
-                      <object class="GtkLabel" id="lbl_svc_whisper">
-                        <property name="visible">True</property>
-                        <property name="label">Whisper STT</property>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkSwitch" id="sw_whisper">
-                        <property name="visible">True</property>
-                        <property name="valign">center</property>
-                      </object>
-                    </child>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkBox" id="box_svc_tts">
-                    <property name="visible">True</property>
-                    <property name="spacing">6</property>
-                    <child>
-                      <object class="GtkLabel" id="lbl_svc_tts">
-                        <property name="visible">True</property>
-                        <property name="label">Piper TTS</property>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkSwitch" id="sw_tts">
-                        <property name="visible">True</property>
-                        <property name="valign">center</property>
-                      </object>
-                    </child>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkBox" id="box_svc_searxng">
-                    <property name="visible">True</property>
-                    <property name="spacing">6</property>
-                    <child>
-                      <object class="GtkLabel" id="lbl_svc_searxng">
-                        <property name="visible">True</property>
-                        <property name="label">SearXNG</property>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkSwitch" id="sw_searxng">
-                        <property name="visible">True</property>
-                        <property name="valign">center</property>
-                      </object>
-                    </child>
-                  </object>
-                </child>
-              </object>
-            </child>
-            <child>
-              <object class="GtkBox" id="top_actions_box">
-                <property name="visible">True</property>
-                <property name="spacing">6</property>
-                <property name="halign">end</property>
-                <property name="hexpand">True</property>
-                <child>
-                  <object class="GtkButton" id="btn_open_webui">
-                    <property name="visible">True</property>
-                    <property name="label">Open Browser</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkButton" id="btn_open_config">
-                    <property name="visible">True</property>
-                    <property name="label">Config</property>
-                  </object>
-                </child>
-              </object>
-            </child>
-          </object>
-        </child>
-        <child>
-          <object class="GtkSeparator">
-            <property name="visible">True</property>
-          </object>
-        </child>
-        <child>
-          <object class="GtkPaned" id="main_vpaned">
-            <property name="visible">True</property>
-            <property name="orientation">vertical</property>
-            <property name="position">220</property>
+            <property name="orientation">horizontal</property>
+            <property name="position">740</property>
             <property name="vexpand">True</property>
             <child>
-              <object class="GtkBox" id="top_models_box">
+              <object class="GtkBox" id="left_block">
                 <property name="visible">True</property>
                 <property name="orientation">vertical</property>
-                <property name="spacing">6</property>
-                <property name="margin-bottom">4</property>
+                <property name="spacing">8</property>
+                <property name="margin-end">10</property>
+                <child>
+                  <object class="GtkLabel" id="lbl_models_header">
+                    <property name="visible">True</property>
+                    <property name="label">Models</property>
+                    <property name="xalign">0</property>
+                    <attributes>
+                      <attribute name="weight" value="bold" />
+                    </attributes>
+                  </object>
+                </child>
                 <child>
                   <object class="GtkScrolledWindow" id="models_scroll">
                     <property name="visible">True</property>
@@ -173,6 +58,37 @@
                         <property name="model">models_store</property>
                         <property name="enable-search">True</property>
                         <property name="search-column">0</property>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkLabel" id="lbl_llm_status">
+                    <property name="visible">True</property>
+                    <property name="label">LLM: Stopped</property>
+                    <property name="xalign">0</property>
+                    <attributes>
+                      <attribute name="weight" value="bold" />
+                    </attributes>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkBox" id="mem_bars_box">
+                    <property name="visible">True</property>
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">4</property>
+                    <property name="homogeneous">False</property>
+                    <child>
+                      <object class="GtkDrawingArea" id="mem_drawing_area">
+                        <property name="visible">True</property>
+                        <property name="height-request">22</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="lbl_mem_legend">
+                        <property name="visible">True</property>
+                        <property name="xalign">0</property>
+                        <property name="ellipsize">3</property>
                       </object>
                     </child>
                   </object>
@@ -199,42 +115,32 @@
                     <child>
                       <object class="GtkButton" id="btn_stop_llm">
                         <property name="visible">True</property>
-                        <property name="label">Stop LLM</property>
+                        <property name="label">Stop Server</property>
+                        <property name="halign">end</property>
+                        <property name="hexpand">True</property>
                         <style>
                           <class name="destructive-action" />
                         </style>
                       </object>
                     </child>
-                    <child>
-                      <object class="GtkButton" id="btn_refresh">
-                        <property name="visible">True</property>
-                        <property name="label">Refresh</property>
-                        <property name="halign">end</property>
-                        <property name="hexpand">True</property>
-                      </object>
-                    </child>
                   </object>
                 </child>
-              </object>
-            </child>
-            <child>
-              <object class="GtkPaned" id="bottom_hpaned">
-                <property name="visible">True</property>
-                <property name="orientation">horizontal</property>
-                <property name="position">500</property>
-                <property name="margin-top">4</property>
+                <child>
+                  <object class="GtkSeparator">
+                    <property name="visible">True</property>
+                    <property name="margin-top">4</property>
+                    <property name="margin-bottom">2</property>
+                  </object>
+                </child>
                 <child>
                   <object class="GtkFrame" id="frame_conf">
                     <property name="visible">True</property>
                     <property name="label">Model Configuration (model.conf)</property>
-                    <property name="margin-end">6</property>
+                    <property name="shadow-type">none</property>
                     <child>
                       <object class="GtkGrid" id="grid_conf">
                         <property name="visible">True</property>
-                        <property name="margin-start">10</property>
-                        <property name="margin-end">10</property>
-                        <property name="margin-top">8</property>
-                        <property name="margin-bottom">8</property>
+                        <property name="margin-top">6</property>
                         <property name="row-spacing">6</property>
                         <property name="column-spacing">8</property>
                         <child>
@@ -435,17 +341,183 @@
                       </object>
                     </child>
                   </object>
-                  <packing>
-                    <property name="shrink">False</property>
-                    <property name="resize">False</property>
-                  </packing>
+                </child>
+              </object>
+              <packing>
+                <property name="shrink">False</property>
+                <property name="resize">False</property>
+              </packing>
+            </child>
+            <child>
+              <object class="GtkBox" id="right_block">
+                <property name="visible">True</property>
+                <property name="orientation">vertical</property>
+                <property name="spacing">8</property>
+                <property name="margin-start">10</property>
+                <child>
+                  <object class="GtkFrame" id="frame_services">
+                    <property name="visible">True</property>
+                    <property name="label">Companion Services</property>
+                    <property name="shadow-type">none</property>
+                    <child>
+                      <object class="GtkGrid" id="services_grid">
+                        <property name="visible">True</property>
+                        <property name="halign">start</property>
+                        <property name="margin-start">6</property>
+                        <property name="column-spacing">56</property>
+                        <property name="row-spacing">16</property>
+                        <property name="margin-top">8</property>
+                        <property name="margin-bottom">4</property>
+                        <child>
+                          <object class="GtkBox" id="box_svc_webui">
+                            <property name="visible">True</property>
+                            <property name="spacing">18</property>
+                            <child>
+                              <object class="GtkButton" id="btn_open_webui">
+                                <property name="visible">True</property>
+                                <property name="label">Open WebUI</property>
+                                <property name="relief">none</property>
+                                <property name="halign">start</property>
+                                <property name="name">webui_link_btn</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSwitch" id="sw_webui">
+                                <property name="visible">True</property>
+                                <property name="valign">center</property>
+                              </object>
+                            </child>
+                          </object>
+                          <packing>
+                            <property name="left-attach">0</property>
+                            <property name="top-attach">1</property>
+                          </packing>
+                        </child>
+                        <child>
+                          <object class="GtkBox" id="box_svc_whisper">
+                            <property name="visible">True</property>
+                            <property name="spacing">18</property>
+                            <child>
+                              <object class="GtkLabel" id="lbl_svc_whisper">
+                                <property name="visible">True</property>
+                                <property name="label">Whisper Speech-to-Text</property>
+                                <property name="xalign">0</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSwitch" id="sw_whisper">
+                                <property name="visible">True</property>
+                                <property name="valign">center</property>
+                              </object>
+                            </child>
+                          </object>
+                          <packing>
+                            <property name="left-attach">1</property>
+                            <property name="top-attach">0</property>
+                          </packing>
+                        </child>
+                        <child>
+                          <object class="GtkBox" id="box_svc_tts">
+                            <property name="visible">True</property>
+                            <property name="spacing">18</property>
+                            <child>
+                              <object class="GtkLabel" id="lbl_svc_tts">
+                                <property name="visible">True</property>
+                                <property name="label">Piper Text-to-Speech</property>
+                                <property name="xalign">0</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSwitch" id="sw_tts">
+                                <property name="visible">True</property>
+                                <property name="valign">center</property>
+                              </object>
+                            </child>
+                          </object>
+                          <packing>
+                            <property name="left-attach">0</property>
+                            <property name="top-attach">0</property>
+                          </packing>
+                        </child>
+                        <child>
+                          <object class="GtkBox" id="box_svc_searxng">
+                            <property name="visible">True</property>
+                            <property name="spacing">18</property>
+                            <child>
+                              <object class="GtkLabel" id="lbl_svc_searxng">
+                                <property name="visible">True</property>
+                                <property name="label">SearXNG Search</property>
+                                <property name="xalign">0</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSwitch" id="sw_searxng">
+                                <property name="visible">True</property>
+                                <property name="valign">center</property>
+                              </object>
+                            </child>
+                          </object>
+                          <packing>
+                            <property name="left-attach">1</property>
+                            <property name="top-attach">1</property>
+                          </packing>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkBox" id="right_config_bar">
+                    <child>
+                      <object class="GtkCheckButton" id="chk_tray_icon">
+                        <property name="visible">True</property>
+                        <property name="label">Tray Icon</property>
+                        <property name="halign">start</property>
+                        <property name="hexpand">True</property>
+                        <property name="tooltip-text">Enable or disable the system tray applet (llm-tray)</property>
+                      </object>
+                    </child>
+                    <property name="visible">True</property>
+                    <property name="spacing">8</property>
+                    <property name="margin-top">2</property>
+                    <child>
+                      <object class="GtkButton" id="btn_open_config">
+                        <property name="visible">True</property>
+                        <property name="label">Configure</property>
+                        <property name="tooltip-text">Open ~/.config/llm-gui/config.toml</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="btn_refresh">
+                        <property name="visible">True</property>
+                        <property name="label">Reload</property>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkSeparator">
+                    <property name="visible">True</property>
+                    <property name="margin-top">4</property>
+                    <property name="margin-bottom">2</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkLabel" id="lbl_logs_header">
+                    <property name="visible">True</property>
+                    <property name="label">Logs</property>
+                    <property name="xalign">0</property>
+                    <attributes>
+                      <attribute name="weight" value="bold" />
+                    </attributes>
+                  </object>
                 </child>
                 <child>
                   <object class="GtkBox" id="logs_box">
                     <property name="visible">True</property>
                     <property name="orientation">vertical</property>
                     <property name="spacing">6</property>
-                    <property name="margin-start">6</property>
+                    <property name="vexpand">True</property>
                     <child>
                       <object class="GtkNotebook" id="log_notebook">
                         <property name="visible">True</property>
@@ -474,7 +546,7 @@
                         <child>
                           <object class="GtkButton" id="btn_log_clear">
                             <property name="visible">True</property>
-                            <property name="label">Clear View</property>
+                            <property name="label">Clear Log</property>
                           </object>
                         </child>
                       </object>
@@ -482,7 +554,16 @@
                   </object>
                 </child>
               </object>
+              <packing>
+                <property name="shrink">False</property>
+                <property name="resize">True</property>
+              </packing>
             </child>
+          </object>
+        </child>
+        <child>
+          <object class="GtkSeparator">
+            <property name="visible">True</property>
           </object>
         </child>
         <child>
@@ -507,5 +588,7 @@
         </child>
       </object>
     </child>
+    <property name="width-request">1360</property>
+    <property name="height-request">820</property>
   </object>
 </interface>

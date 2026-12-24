@@ -15,9 +15,9 @@ _REPO_EXAMPLE = Path(__file__).resolve().parent.parent / "config/config.example.
 _SHARE_EXAMPLE = Path.home() / ".local/share/llm-gui/config.example.toml"
 EXAMPLE_FILE = _REPO_EXAMPLE if _REPO_EXAMPLE.exists() else _SHARE_EXAMPLE
 
+LAST_ERROR: str | None = None
 
 def ensure_config() -> Path:
-    """Create user config.toml from example if it does not exist yet."""
     if not CONFIG_FILE.exists():
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         if EXAMPLE_FILE.exists():
@@ -26,21 +26,21 @@ def ensure_config() -> Path:
             CONFIG_FILE.write_text("", encoding="utf-8")
     return CONFIG_FILE
 
-
 def load_config() -> dict:
-    """Load and return the parsed TOML configuration."""
+    global LAST_ERROR
+    LAST_ERROR = None
     cfg_path = ensure_config()
-    with open(cfg_path, "rb") as f:
-        return tomllib.load(f)
-
+    try:
+        with open(cfg_path, "rb") as f:
+            return tomllib.load(f)
+    except (tomllib.TOMLDecodeError, OSError) as exc:
+        LAST_ERROR = f"Failed to parse {cfg_path}:\n{exc}"
+        return {}
 
 def expand(path_str: str) -> str:
-    """Expand ~ and environment variables in path strings."""
     return os.path.expandvars(os.path.expanduser(str(path_str)))
 
-
 def export_shell_env(cfg: dict) -> str:
-    """Render flattened shell-safe environment variables for Bash wrappers."""
     gen = cfg.get("general", {})
     llama = cfg.get("llama", {})
     svcs = cfg.get("services", {})
@@ -76,8 +76,7 @@ def export_shell_env(cfg: dict) -> str:
         "LLM_WHISPER_EXTRA": str(whisper.get("extra_args", "-fa")),
         "LLM_TTS_ENABLED": "1" if tts.get("enabled", True) else "0",
         "LLM_TTS_PORT": str(tts.get("port", 8082)),
-        "LLM_TTS_HOST": str(tts.get("host", "0.0.0.0")),
-        "LLM_TTS_BIN": expand(tts.get("piper_binary", "piper-tts")),
+        "LLM_TTS_HOST": str(tts.get("host", "127.0.0.1")),
         "LLM_SEARXNG_ENABLED": "1" if searxng.get("enabled", True) else "0",
         "LLM_SEARXNG_PORT": str(searxng.get("port", 8888)),
         "LLM_SEARXNG_DIR": expand(searxng.get("working_dir", "~/ai/searxng")),
@@ -87,9 +86,10 @@ def export_shell_env(cfg: dict) -> str:
     }
     return "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_map.items())
 
-
 if __name__ == "__main__":
     cfg = load_config()
+    if LAST_ERROR:
+        print(LAST_ERROR, file=sys.stderr)
     if "--export-env" in sys.argv:
         print(export_shell_env(cfg))
     elif "--path" in sys.argv:

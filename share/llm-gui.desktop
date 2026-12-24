@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LLM Control Center
+Comment=Manage local llama.cpp models and companion AI services
+Exec=llm-gui
+Icon=applications-science
+Terminal=false
+Categories=Development;Utility;
+Keywords=LLM;AI;llama.cpp;Whisper;TTS;

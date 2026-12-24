@@ -40,6 +40,8 @@ install_item() {
 
 install_item "$REPO_DIR/ui/llm-gui.ui" "$SHARE_DIR/llm-gui.ui" 0
 install_item "$REPO_DIR/config/config.example.toml" "$SHARE_DIR/config.example.toml" 0
+mkdir -p "$HOME/.local/share/applications"
+install_item "$REPO_DIR/share/llm-gui.desktop" "$HOME/.local/share/applications/llm-gui.desktop" 0
 
 for script in "$REPO_DIR"/bin/*; do
     name="$(basename "$script")"

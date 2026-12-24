@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+exec whisper-server \
+  -m "$HOME/ai/whisper-models/ggml-large-v3-turbo.bin" \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --inference-path /v1/audio/transcriptions \
+  -l auto

@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -e
+
+MODELS_DIR="$HOME/ai/models"
+TARGET="${1:-qwen3-vl-32b}"
+
+show_help() {
+  cat << HELP
+Verwendung: llm-run [MODELL-ORDNER | BEFEHL] [KONTEXT-GRÖSSE]
+
+Startet llama-server (Vulkan, Port 8080, Alias 'local-coder' für Cline)
+mit dem Modell aus ~/ai/models/<MODELL-ORDNER>.
+Liest automatisch eine optionale 'model.conf' aus dem Modell-Ordner ein.
+
+Befehle:
+  list              Listet alle Modell-Ordner inkl. Status/Beschreibung auf
+  -h, --help        Zeigt diese Hilfe an
+
+Beispiele:
+  llm-run                       Startet Standardmodell (qwen3-vl-32b)
+  llm-run qwen3-coder-next      Startet Modell mit dessen model.conf
+  llm-run qwen3-vl-32b 131072   Überschreibt CTX_SIZE temporär per CLI
+
+Verfügbare Modelle in $MODELS_DIR:
+HELP
+  for dir in "$MODELS_DIR"/*/; do
+    [[ -d "$dir" ]] || continue
+    name=$(basename "$dir")
+    desc=""
+    if [[ -f "$dir/model.conf" ]]; then
+      desc=$(grep -E '^DESCRIPTION=' "$dir/model.conf" | cut -d'=' -f2- | tr -d '"'\''')
+    fi
+    printf "  - %-24s %s\n" "$name" "$desc"
+  done
+}
+
+case "$TARGET" in
+  -h|--help|help)
+    show_help
+    exit 0
+    ;;
+  list)
+    show_help
+    exit 0
+    ;;
+esac
+
+MODEL_DIR="$MODELS_DIR/$TARGET"
+if [[ ! -d "$MODEL_DIR" ]]; then
+  echo "Fehler: Ordner '$MODEL_DIR' existiert nicht."
+  echo ""
+  show_help
+  exit 1
+fi
+
+# 1. Standardwerte setzen
+DESCRIPTION=""
+CTX_SIZE=65536
+TEMP=0.6
+TOP_P=0.95
+TOP_K=""
+MIN_P=""
+CACHE_REUSE=256
+IMAGE_MIN_TOKENS=1024
+IMAGE_MAX_TOKENS=4096
+EXTRA_ARGS=""
+
+# 2. Optionale model.conf aus dem Modell-Ordner laden (überschreibt Standards)
+if [[ -f "$MODEL_DIR/model.conf" ]]; then
+  echo "Lade Konfiguration: $MODEL_DIR/model.conf"
+  # shellcheck disable=SC1090
+  source "$MODEL_DIR/model.conf"
+fi
+
+# 3. Optionales CLI-Argument überschreibt CTX_SIZE
+if [[ -n "$2" ]]; then
+  CTX_SIZE="$2"
+fi
+
+# 4. GGUF-Dateien im Ordner finden
+MODEL_FILE=$(find "$MODEL_DIR" -maxdepth 1 -name "*.gguf" ! -name "*mmproj*" | sort | head -n 1)
+MMPROJ_FILE=$(find "$MODEL_DIR" -maxdepth 1 -name "*mmproj*.gguf" | sort | head -n 1)
+
+if [[ -z "$MODEL_FILE" ]]; then
+  echo "Fehler: Keine Modell-.gguf in $MODEL_DIR gefunden."
+  exit 1
+fi
+
+# 5. Argumentliste für llama-server zusammenbauen
+ARGS=(
+  -m "$MODEL_FILE"
+  --host 127.0.0.1
+  --port 8080
+  --cors-origins "http://localhost:3000,http://127.0.0.1:3000"
+  --alias "local-coder"
+  -ngl 999
+  -lm none
+  -c "$CTX_SIZE"
+  -np 1
+  -fa on
+  --cache-type-k q8_0
+  --cache-type-v q8_0
+  --jinja
+  --temp "$TEMP"
+  --top-p "$TOP_P"
+)
+
+[[ -n "$TOP_K" ]] && ARGS+=(--top-k "$TOP_K")
+[[ -n "$MIN_P" ]] && ARGS+=(--min-p "$MIN_P")
+
+if [[ -n "$MMPROJ_FILE" ]]; then
+  echo "Modus: Vision + Coding | Kontext: $CTX_SIZE"
+  ARGS+=(--mmproj "$MMPROJ_FILE" --image-min-tokens "$IMAGE_MIN_TOKENS" --image-max-tokens "$IMAGE_MAX_TOKENS")
+else
+  echo "Modus: Pure Coding | Kontext: $CTX_SIZE | Cache-Reuse: $CACHE_REUSE"
+  ARGS+=(--cache-reuse "$CACHE_REUSE")
+fi
+
+# Zusätzliche individuelle Flags aus model.conf anhängen
+if [[ -n "$EXTRA_ARGS" ]]; then
+  # shellcheck disable=SC2206
+  ARGS+=($EXTRA_ARGS)
+fi
+
+echo "Starte $(basename "$MODEL_FILE") ..."
+exec llama-server "${ARGS[@]}"

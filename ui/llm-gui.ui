@@ -1,0 +1,243 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk+" version="3.20"/>
+
+  <!-- Datenmodell für die Modell-Tabelle (entspricht ObservableCollection) -->
+  <object class="GtkListStore" id="model_store">
+    <columns>
+      <column type="gchararray"/> <!-- 0: Status -->
+      <column type="gchararray"/> <!-- 1: Ordnername -->
+      <column type="gchararray"/> <!-- 2: Größe -->
+      <column type="gchararray"/> <!-- 3: Typ (Vision/Text) -->
+      <column type="gchararray"/> <!-- 4: Kontext -->
+      <column type="gchararray"/> <!-- 5: Beschreibung -->
+    </columns>
+  </object>
+
+  <object class="GtkWindow" id="main_window">
+    <property name="title">LLM Control Center</property>
+    <property name="default-width">980</property>
+    <property name="default-height">680</property>
+    <signal name="destroy" handler="on_window_destroy"/>
+
+    <child>
+      <object class="GtkBox" id="root_box">
+        <property name="orientation">vertical</property>
+        <property name="spacing">8</property>
+        <property name="margin">10</property>
+
+        <!-- 1. Obere Status- & Dienstleiste -->
+        <child>
+          <object class="GtkBox" id="top_bar">
+            <property name="spacing">12</property>
+            <child>
+              <object class="GtkLabel" id="lbl_llm_status">
+                <property name="xalign">0</property>
+                <property name="use-markup">True</property>
+                <property name="label">&lt;b&gt;LLM-Server:&lt;/b&gt; Prüfe...</property>
+              </object>
+              <packing><property name="expand">True</property><property name="fill">True</property></packing>
+            </child>
+
+            <!-- Switch: Open WebUI -->
+            <child>
+              <object class="GtkBox">
+                <property name="spacing">4</property>
+                <child><object class="GtkLabel"><property name="label">Open WebUI</property></object></child>
+                <child>
+                  <object class="GtkSwitch" id="sw_webui">
+                    <signal name="notify::active" handler="on_sw_webui_toggled"/>
+                  </object>
+                </child>
+              </object>
+            </child>
+
+            <!-- Switch: Whisper STT -->
+            <child>
+              <object class="GtkBox">
+                <property name="spacing">4</property>
+                <child><object class="GtkLabel"><property name="label">Whisper STT</property></object></child>
+                <child>
+                  <object class="GtkSwitch" id="sw_whisper">
+                    <signal name="notify::active" handler="on_sw_whisper_toggled"/>
+                  </object>
+                </child>
+              </object>
+            </child>
+
+            <!-- Switch: Piper TTS -->
+            <child>
+              <object class="GtkBox">
+                <property name="spacing">4</property>
+                <child><object class="GtkLabel"><property name="label">Piper TTS</property></object></child>
+                <child>
+                  <object class="GtkSwitch" id="sw_tts">
+                    <signal name="notify::active" handler="on_sw_tts_toggled"/>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <!-- Switch: SearXNG Websuche -->
+            <child>
+              <object class="GtkBox">
+                <property name="spacing">4</property>
+                <child><object class="GtkLabel"><property name="label">SearXNG</property></object></child>
+                <child>
+                  <object class="GtkSwitch" id="sw_search">
+                    <signal name="notify::active" handler="on_sw_search_toggled"/>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </child>
+
+        <!-- 2. Speicher-Balken (RAM & GPU GTT) -->
+        <child>
+          <object class="GtkBox" id="mem_bar">
+            <property name="spacing">12</property>
+            <child>
+              <object class="GtkProgressBar" id="bar_ram">
+                <property name="show-text">True</property>
+              </object>
+              <packing><property name="expand">True</property><property name="fill">True</property></packing>
+            </child>
+            <child>
+              <object class="GtkProgressBar" id="bar_gtt">
+                <property name="show-text">True</property>
+              </object>
+              <packing><property name="expand">True</property><property name="fill">True</property></packing>
+            </child>
+          </object>
+        </child>
+
+        <!-- 3. Geteilter Hauptbereich (GridSplitter-Äquivalent) -->
+        <child>
+          <object class="GtkPaned" id="main_paned">
+            <property name="orientation">vertical</property>
+            <property name="position">230</property>
+
+            <!-- Oben: Tabelle + Buttons -->
+            <child>
+              <object class="GtkBox">
+                <property name="orientation">vertical</property>
+                <property name="spacing">6</property>
+                <child>
+                  <object class="GtkScrolledWindow">
+                    <child>
+                      <object class="GtkTreeView" id="tree_models">
+                        <property name="model">model_store</property>
+                        <signal name="row-activated" handler="on_model_activated"/>
+                        <child internal-child="selection">
+                          <object class="GtkTreeSelection" id="tree_selection">
+                            <signal name="changed" handler="on_model_selected"/>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                  <packing><property name="expand">True</property><property name="fill">True</property></packing>
+                </child>
+
+                <child>
+                  <object class="GtkBox">
+                    <property name="spacing">8</property>
+                    <child>
+                      <object class="GtkButton" id="btn_start">
+                        <property name="label">▶ Modell starten (Cline)</property>
+                        <signal name="clicked" handler="on_start_clicked"/>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="btn_router">
+                        <property name="label">⇄ Router-Modus (Open WebUI)</property>
+                        <signal name="clicked" handler="on_router_clicked"/>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="btn_stop">
+                        <property name="label">■ LLM stoppen (GTT freigeben)</property>
+                        <signal name="clicked" handler="on_stop_clicked"/>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="btn_browser">
+                        <property name="label">🌐 Open WebUI im Browser</property>
+                        <signal name="clicked" handler="on_browser_clicked"/>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+              </object>
+              <packing><property name="resize">True</property><property name="shrink">False</property></packing>
+            </child>
+
+            <!-- Unten: Notebook mit 4 Log-Tabs + Config-Editor -->
+            <child>
+              <object class="GtkNotebook" id="notebook">
+                <child>
+                  <object class="GtkScrolledWindow" id="sc_log_llm">
+                    <child><object class="GtkTextView" id="tv_log_llm"><property name="editable">False</property><property name="cursor-visible">False</property><property name="monospace">True</property></object></child>
+                  </object>
+                </child>
+                <child type="tab"><object class="GtkLabel"><property name="label">Log: LLM-Server</property></object></child>
+
+                <child>
+                  <object class="GtkScrolledWindow" id="sc_log_web">
+                    <child><object class="GtkTextView" id="tv_log_web"><property name="editable">False</property><property name="cursor-visible">False</property><property name="monospace">True</property></object></child>
+                  </object>
+                </child>
+                <child type="tab"><object class="GtkLabel"><property name="label">Log: Open WebUI</property></object></child>
+
+                <child>
+                  <object class="GtkScrolledWindow" id="sc_log_whi">
+                    <child><object class="GtkTextView" id="tv_log_whi"><property name="editable">False</property><property name="cursor-visible">False</property><property name="monospace">True</property></object></child>
+                  </object>
+                </child>
+                <child type="tab"><object class="GtkLabel"><property name="label">Log: Whisper</property></object></child>
+
+                <child>
+                  <object class="GtkScrolledWindow" id="sc_log_tts">
+                    <child><object class="GtkTextView" id="tv_log_tts"><property name="editable">False</property><property name="cursor-visible">False</property><property name="monospace">True</property></object></child>
+                  </object>
+                </child>
+                <child type="tab"><object class="GtkLabel"><property name="label">Log: Piper TTS</property></object></child>
+
+                <child>
+                  <object class="GtkScrolledWindow" id="sc_log_search">
+                    <child><object class="GtkTextView" id="tv_log_search"><property name="editable">False</property><property name="cursor-visible">False</property><property name="monospace">True</property></object></child>
+                  </object>
+                </child>
+                <child type="tab"><object class="GtkLabel"><property name="label">Log: SearXNG</property></object></child>
+
+                <!-- Tab 5: model.conf Editor -->
+                <child>
+                  <object class="GtkBox">
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">6</property>
+                    <property name="margin">6</property>
+                    <child>
+                      <object class="GtkScrolledWindow">
+                        <child><object class="GtkTextView" id="tv_conf"><property name="monospace">True</property></object></child>
+                      </object>
+                      <packing><property name="expand">True</property><property name="fill">True</property></packing>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="btn_save_conf">
+                        <property name="label">💾 model.conf speichern</property>
+                        <signal name="clicked" handler="on_save_conf_clicked"/>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child type="tab"><object class="GtkLabel"><property name="label">⚙ model.conf Editor</property></object></child>
+              </object>
+              <packing><property name="resize">True</property><property name="shrink">False</property></packing>
+            </child>
+          </object>
+          <packing><property name="expand">True</property><property name="fill">True</property></packing>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>

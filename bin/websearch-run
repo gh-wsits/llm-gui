@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+export SEARXNG_SETTINGS_PATH="$HOME/.config/searxng/settings.yml"
+exec "$HOME/ai/searxng/.venv/bin/python" -m searx.webapp

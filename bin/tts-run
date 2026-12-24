@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+PYTHON_BIN="$HOME/.local/share/uv/tools/piper-tts/bin/python"
+exec "$PYTHON_BIN" - << 'PY'
+import io, re, wave
+from pathlib import Path
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
+from piper_tts import PiperVoice
+from lingua import Language, LanguageDetectorBuilder
+import uvicorn
+
+VOICE_DIR = Path.home() / "ai" / "piper-voices"
+VOICE_MAP = {
+    Language.GERMAN: "de_DE-thorsten-high.onnx",
+    Language.ENGLISH: "en_US-lessac-medium.onnx",
+    Language.POLISH: "pl_PL-darkman-medium.onnx",
+    Language.FRENCH: "fr_FR-siwis-medium.onnx",
+    Language.DUTCH: "nl_NL-mls-medium.onnx",
+}
+
+voices = {}
+for lang, fname in VOICE_MAP.items():
+    p = VOICE_DIR / fname
+    if p.exists():
+        print(f"Lade Stimme für {lang.name}: {fname}", flush=True)
+        voices[lang] = PiperVoice.load(str(p))
+
+DEFAULT_LANG = Language.GERMAN if Language.GERMAN in voices else next(iter(voices))
+detector = LanguageDetectorBuilder.from_languages(*voices.keys()).build()
+app = FastAPI()
+
+def clean_text(text: str) -> str:
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"[*#_`>]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+def split_sentences(text: str):
+    parts = re.split(r'(?<=[.!?])\s+', text)
+    return [p.strip() for p in parts if p.strip()]
+
+@app.post("/v1/audio/speech")
+async def speech(req: Request):
+    data = await req.json()
+    text = clean_text(data.get("input", ""))
+    if not text:
+        return Response(content=b"", media_type="audio/wav")
+
+    # Gesamtsprache als Fallback für sehr kurze Einzelwörter
+    doc_lang = detector.detect_language_of(text) or DEFAULT_LANG
+    pcm_chunks = []
+    sample_rate = 22050
+
+    for sentence in split_sentences(text):
+        # Bei sehr kurzen Fragmenten (< 18 Zeichen) Gesamtsprache behalten, sonst satzweise erkennen
+        lang = (detector.detect_language_of(sentence) or doc_lang) if len(sentence) >= 18 else doc_lang
+        voice = voices.get(lang, voices[DEFAULT_LANG])
+        tmp = io.BytesIO()
+        with wave.open(tmp, "wb") as w_in:
+            voice.synthesize_wav(sentence, w_in)
+        tmp.seek(0)
+        with wave.open(tmp, "rb") as w_out:
+            sample_rate = w_out.getframerate()
+            pcm_chunks.append(w_out.readframes(w_out.getnframes()))
+
+    out_buf = io.BytesIO()
+    with wave.open(out_buf, "wb") as wav_final:
+        wav_final.setnchannels(1)
+        wav_final.setsampwidth(2)
+        wav_final.setframerate(sample_rate)
+        wav_final.writeframes(b"".join(pcm_chunks))
+
+    return Response(content=out_buf.getvalue(), media_type="audio/wav")
+
+print(f"Satz-Multilingual TTS bereit auf http://localhost:8082 ({len(voices)} Stimmen)", flush=True)
+uvicorn.run(app, host="127.0.0.1", port=8082, log_level="warning")
+PY

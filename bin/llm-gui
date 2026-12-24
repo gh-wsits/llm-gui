@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+import os, signal, subprocess, time
+from pathlib import Path
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+UI_FILE = Path.home() / ".local" / "share" / "llm-gui" / "llm-gui.ui"
+MODELS_DIR = Path.home() / "ai" / "models"
+STATE_DIR = Path.home() / ".local" / "state" / "llm-ui"
+LLM_PID, LLM_ACT, LLM_LOG = STATE_DIR / "llama.pid", STATE_DIR / "active.txt", STATE_DIR / "llama.log"
+WEB_PID, WEB_LOG = STATE_DIR / "webui.pid", STATE_DIR / "webui.log"
+WHI_PID, WHI_LOG = STATE_DIR / "whisper.pid", STATE_DIR / "whisper.log"
+TTS_PID, TTS_LOG = STATE_DIR / "tts.pid", STATE_DIR / "tts.log"
+SEA_PID, SEA_LOG = STATE_DIR / "searxng.pid", STATE_DIR / "searxng.log"
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def get_mem():
+    ru = rt = gu = gt = 0.0
+    try:
+        info = {l.split()[0].rstrip(":"): int(l.split()[1]) for l in open("/proc/meminfo") if len(l.split()) >= 2}
+        rt, ru = info.get("MemTotal", 0) / 1048576, (info.get("MemTotal", 0) - info.get("MemAvailable", 0)) / 1048576
+    except Exception:
+        pass
+    for c in sorted(Path("/sys/class/drm").glob("card*/device")):
+        if (c / "mem_info_gtt_total").exists():
+            gt = int((c / "mem_info_gtt_total").read_text()) / (1024**3)
+            gu = int((c / "mem_info_gtt_used").read_text()) / (1024**3)
+            break
+    return ru, rt, gu, gt
+
+
+def check_pid(pf, clean=None):
+    if not pf.exists():
+        return None
+    try:
+        pid = int(pf.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        pf.unlink(missing_ok=True)
+        if clean:
+            clean.unlink(missing_ok=True)
+        return None
+
+
+def stop_proc(pf, clean=None):
+    if pid := check_pid(pf, clean):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            for _ in range(30):
+                os.kill(pid, 0)
+                time.sleep(0.1)
+        except Exception:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except Exception:
+                pass
+    pf.unlink(missing_ok=True)
+    if clean:
+        clean.unlink(missing_ok=True)
+
+
+class LLMController:
+    def __init__(self, builder: Gtk.Builder):
+        self.updating_ui = False
+        self.selected_model = None
+
+        # UI-Objekte aus .ui referenzieren
+        self.window = builder.get_object("main_window")
+        self.model_store = builder.get_object("model_store")
+        self.tree_models = builder.get_object("tree_models")
+        self.lbl_llm_status = builder.get_object("lbl_llm_status")
+        self.sw_webui = builder.get_object("sw_webui")
+        self.sw_whisper = builder.get_object("sw_whisper")
+        self.sw_tts = builder.get_object("sw_tts")
+        self.sw_search = builder.get_object("sw_search")
+        self.bar_ram = builder.get_object("bar_ram")
+        self.bar_gtt = builder.get_object("bar_gtt")
+        self.notebook = builder.get_object("notebook")
+        self.tv_conf = builder.get_object("tv_conf")
+
+        self.logs = [
+            (builder.get_object("tv_log_llm").get_buffer(), builder.get_object("sc_log_llm"), LLM_LOG),
+            (builder.get_object("tv_log_web").get_buffer(), builder.get_object("sc_log_web"), WEB_LOG),
+            (builder.get_object("tv_log_whi").get_buffer(), builder.get_object("sc_log_whi"), WHI_LOG),
+            (builder.get_object("tv_log_tts").get_buffer(), builder.get_object("sc_log_tts"), TTS_LOG),
+            (builder.get_object("tv_log_search").get_buffer(), builder.get_object("sc_log_search"), SEA_LOG),
+        ]
+
+        # Spalten für TreeView binden
+        for idx, title in enumerate(["Status", "Modell-Ordner", "Größe", "Typ", "Kontext", "Beschreibung"]):
+            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
+            col.set_resizable(True)
+            self.tree_models.append_column(col)
+
+        self.refresh_models()
+        self.refresh_status()
+        GLib.timeout_add(800, self.refresh_status)
+
+    def refresh_models(self):
+        act = LLM_ACT.read_text().strip() if check_pid(LLM_PID, LLM_ACT) and LLM_ACT.exists() else None
+        self.model_store.clear()
+        if not MODELS_DIR.exists():
+            return
+        for d in sorted(MODELS_DIR.iterdir()):
+            if not d.is_dir():
+                continue
+            ggufs = sorted(p for p in d.glob("*.gguf") if "mmproj" not in p.name.lower())
+            if not ggufs:
+                continue
+            mm = sorted(d.glob("*mmproj*.gguf"))
+            conf = {}
+            cf = d / "model.conf"
+            if cf.exists():
+                for l in cf.read_text().splitlines():
+                    if "=" in l and not l.strip().startswith("#"):
+                        k, v = l.split("=", 1)
+                        conf[k.strip()] = v.strip().strip('"').strip("'")
+            gb = sum(p.stat().st_size for p in ggufs + mm) / (1024**3)
+            st = "● LÄUFT" if d.name == act else ""
+            self.model_store.append([st, d.name, f"{gb:.1f} GB", "Vision" if mm else "Text", conf.get("CTX_SIZE", "65536"), conf.get("DESCRIPTION", "")])
+
+    def _toggle_service(self, sw, pf, lf, cmd):
+        if self.updating_ui:
+            return
+        if sw.get_active():
+            if not check_pid(pf):
+                lf.write_text("")
+                p = subprocess.Popen(cmd, stdout=open(lf, "w"), stderr=subprocess.STDOUT, start_new_session=True)
+                pf.write_text(str(p.pid))
+        else:
+            stop_proc(pf)
+
+    # --- Signal-Handler (gebunden über .ui) ---
+    def on_window_destroy(self, *_):
+        Gtk.main_quit()
+
+    def on_model_selected(self, selection):
+        model, it = selection.get_selected()
+        if not it:
+            return
+        self.selected_model = model[it][1]
+        cf = MODELS_DIR / self.selected_model / "model.conf"
+        buf = self.tv_conf.get_buffer()
+        buf.set_text(cf.read_text() if cf.exists() else f'DESCRIPTION="{self.selected_model}"\nCTX_SIZE=65536\nTEMP=0.6\nTOP_P=0.95\nCACHE_REUSE=256\n')
+
+    def on_model_activated(self, *_):
+        self.on_start_clicked()
+
+    def on_start_clicked(self, *_):
+        if not self.selected_model:
+            return
+        stop_proc(LLM_PID, LLM_ACT)
+        LLM_LOG.write_text("")
+        p = subprocess.Popen([str(Path.home() / ".local/bin/llm-run"), self.selected_model], stdout=open(LLM_LOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        LLM_PID.write_text(str(p.pid))
+        LLM_ACT.write_text(self.selected_model)
+        self.notebook.set_current_page(0)
+        self.refresh_models()
+        self.refresh_status()
+
+    def on_router_clicked(self, *_):
+        stop_proc(LLM_PID, LLM_ACT)
+        LLM_LOG.write_text("")
+        p = subprocess.Popen([str(Path.home() / ".local/bin/llm-router")], stdout=open(LLM_LOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        LLM_PID.write_text(str(p.pid))
+        LLM_ACT.write_text("ROUTER (OpenWebUI)")
+        self.notebook.set_current_page(0)
+        self.refresh_models()
+        self.refresh_status()
+
+    def on_stop_clicked(self, *_):
+        stop_proc(LLM_PID, LLM_ACT)
+        with open(LLM_LOG, "a") as f:
+            f.write("\n--- LLM-Server gestoppt ---\n")
+        self.refresh_models()
+        self.refresh_status()
+
+    def on_browser_clicked(self, *_):
+        subprocess.Popen(["xdg-open", "http://localhost:3000"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def on_save_conf_clicked(self, *_):
+        if not self.selected_model:
+            return
+        cf = MODELS_DIR / self.selected_model / "model.conf"
+        buf = self.tv_conf.get_buffer()
+        cf.write_text(buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True))
+        self.refresh_models()
+
+    def on_sw_webui_toggled(self, sw, _):
+        self._toggle_service(sw, WEB_PID, WEB_LOG, ["open-webui", "serve", "--port", "3000"])
+
+    def on_sw_whisper_toggled(self, sw, _):
+        self._toggle_service(sw, WHI_PID, WHI_LOG, [str(Path.home() / ".local/bin/whisper-run")])
+
+    def on_sw_tts_toggled(self, sw, _):
+        self._toggle_service(sw, TTS_PID, TTS_LOG, [str(Path.home() / ".local/bin/tts-run")])
+
+    def on_sw_search_toggled(self, sw, _):
+        self._toggle_service(sw, SEA_PID, SEA_LOG, [str(Path.home() / ".local/bin/websearch-run")])
+
+    def refresh_status(self):
+        self.updating_ui = True
+        act = LLM_ACT.read_text().strip() if check_pid(LLM_PID, LLM_ACT) and LLM_ACT.exists() else None
+        self.lbl_llm_status.set_markup(
+            f"<b>LLM-Server:</b> <span foreground='#2ec27e'>● {act}</span>" if act else "<b>LLM-Server:</b> <span foreground='#e01b24'>● Gestoppt</span>"
+        )
+        self.sw_webui.set_active(bool(check_pid(WEB_PID)))
+        self.sw_whisper.set_active(bool(check_pid(WHI_PID)))
+        self.sw_tts.set_active(bool(check_pid(TTS_PID)))
+        self.sw_search.set_active(bool(check_pid(SEA_PID)))
+        self.updating_ui = False
+
+        ru, rt, gu, gt = get_mem()
+        if rt > 0:
+            self.bar_ram.set_fraction(min(1.0, ru / rt))
+            self.bar_ram.set_text(f"RAM: {ru:.1f} / {rt:.1f} GiB")
+        if gt > 0:
+            self.bar_gtt.set_fraction(min(1.0, gu / gt))
+            self.bar_gtt.set_text(f"GPU GTT: {gu:.1f} / {gt:.1f} GiB")
+
+        for buf, sc, lf in self.logs:
+            txt = "\n".join(lf.read_text(errors="replace").splitlines()[-80:]) if lf.exists() else "(Keine Logs)"
+            if buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True) != txt:
+                buf.set_text(txt)
+                adj = sc.get_vadjustment()
+                adj.set_value(adj.get_upper())
+        return True
+
+
+if __name__ == "__main__":
+    builder = Gtk.Builder.new_from_file(str(UI_FILE))
+    ctrl = LLMController(builder)
+    builder.connect_signals(ctrl)
+    ctrl.window.show_all()
+    Gtk.main()

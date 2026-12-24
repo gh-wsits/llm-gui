@@ -118,6 +118,12 @@ def is_port_in_use(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+_LOGO_CANDIDATES = [
+    Path(__file__).resolve().parent.parent / "docs/logo.svg",
+    Path.home() / ".local/share/llm-gui/logo.svg",
+]
+_LOGO_PATH = next((str(p) for p in _LOGO_CANDIDATES if p.exists()), None)
+
 class LLMControlCenter:
     def __init__(self):
         self.cfg = llm_config.load_config()
@@ -141,6 +147,8 @@ class LLMControlCenter:
         self.builder = Gtk.Builder.new_from_file(str(UI_FILE))
         self.window: Gtk.ApplicationWindow = self.builder.get_object("main_window")
         self.window.set_title(gen.get("window_title", "LLM Control Center"))
+        if _LOGO_PATH:
+            self.window.set_icon_from_file(_LOGO_PATH)
         self.gui_pid_file = self.state_dir / "gui.pid"
         self.gui_pid_file.write_text(str(os.getpid()), encoding="utf-8")
         signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(lambda: self.window.present() and False))
@@ -166,6 +174,7 @@ class LLMControlCenter:
         self.mem_stats = read_memory_stats()
         self.mem_da = self.builder.get_object("mem_drawing_area")
         self.mem_da.connect("draw", self._on_draw_memory)
+        self._init_memory_legend()
         self.refresh_models()
         self.poll_status()
         GLib.timeout_add(self.refresh_ms, self.poll_status)
@@ -679,20 +688,64 @@ class LLMControlCenter:
             self._stop_process(tray_pid)
             self.set_status("Stopped system tray applet.")
 
+    def _init_memory_legend(self):
+        self.legend_items = {}
+        leg_box = self.builder.get_object("mem_legend_box")
+        specs = [
+            ("ram", (0.21, 0.52, 0.89, 0.90)),
+            ("gpu", (0.57, 0.25, 0.67, 0.90)),
+            ("free", (0.69, 0.69, 0.71, 0.65)),
+            ("reserve", (0.37, 0.36, 0.39, 0.75)),
+            ("swap", (0.90, 0.11, 0.14, 0.95)),
+        ]
+        for key, rgba in specs:
+            item_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5, valign=Gtk.Align.CENTER)
+            swatch = Gtk.DrawingArea(valign=Gtk.Align.CENTER)
+            swatch.set_size_request(10, 10)
+            swatch.connect("draw", self._draw_swatch, key)
+            lbl = Gtk.Label(valign=Gtk.Align.CENTER)
+            item_box.pack_start(swatch, False, False, 0)
+            item_box.pack_start(lbl, False, False, 0)
+            item_box.show_all()
+            leg_box.pack_start(item_box, False, False, 0)
+            self.legend_items[key] = {"box": item_box, "swatch": swatch, "lbl": lbl, "rgba": rgba}
+
+    def _draw_swatch(self, widget: Gtk.DrawingArea, cr, key: str):
+        w, h = widget.get_allocated_width(), widget.get_allocated_height()
+        cr.set_source_rgba(*self.legend_items[key]["rgba"])
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        return False
+
     def _update_memory_legend(self):
         st = self.mem_stats
-        lbl = self.builder.get_object("lbl_mem_legend")
-        parts = [f'<span foreground="#3584e4">■</span> RAM: <b>{format_bytes(st["sys_ram_used"])}</b>']
+        self.legend_items["ram"]["lbl"].set_markup(f"RAM: <b>{format_bytes(st['sys_ram_used'])}</b>")
+
         if st["has_gpu"]:
             g_lbl = "VRAM/GTT" if st["is_uma"] else "VRAM"
-            parts.append(f'<span foreground="#9141ac">■</span> {g_lbl}: <b>{format_bytes(st["gpu_used"])}</b>')
-        parts.append(f'<span foreground="#b0b0b4">■</span> Free: <b>{format_bytes(st["free_ram"])}</b>')
+            self.legend_items["gpu"]["lbl"].set_markup(f"{g_lbl}: <b>{format_bytes(st['gpu_used'])}</b>")
+            self.legend_items["gpu"]["box"].set_visible(True)
+        else:
+            self.legend_items["gpu"]["box"].set_visible(False)
+
+        self.legend_items["free"]["lbl"].set_markup(f"Free: <b>{format_bytes(st['free_ram'])}</b>")
+
         if st["is_uma"] and st["os_reserve"] > 0:
-            parts.append(f'<span foreground="#5e5c64">■</span> Reserve: {format_bytes(st["os_reserve"])}')
+            self.legend_items["reserve"]["lbl"].set_markup(f"Reserve: <b>{format_bytes(st['os_reserve'])}</b>")
+            self.legend_items["reserve"]["box"].set_visible(True)
+        else:
+            self.legend_items["reserve"]["box"].set_visible(False)
+
         if st["swap_total"] > 0:
-            sw_col = "#e01b24" if st["swap_used"] > 64 * 1024 * 1024 else "#ff7800"
-            parts.append(f'<span foreground="{sw_col}">■</span> Swap: <b>{format_bytes(st["swap_used"])}</b>/{format_bytes(st["swap_total"])}')
-        lbl.set_markup("  ".join(parts))
+            is_high = st["swap_used"] > 64 * 1024 * 1024
+            self.legend_items["swap"]["rgba"] = (0.90, 0.11, 0.14, 0.95) if is_high else (1.0, 0.47, 0.0, 0.85)
+            self.legend_items["swap"]["swatch"].queue_draw()
+            self.legend_items["swap"]["lbl"].set_markup(
+                f"Swap: <b>{format_bytes(st['swap_used'])}</b> / {format_bytes(st['swap_total'])}"
+            )
+            self.legend_items["swap"]["box"].set_visible(True)
+        else:
+            self.legend_items["swap"]["box"].set_visible(False)
 
         tt_lines = [
             f"System RAM: {format_bytes(st['sys_ram_used'])}",

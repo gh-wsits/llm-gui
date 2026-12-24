@@ -16,6 +16,8 @@
     <property name="default-width">1600</property>
     <property name="default-height">960</property>
     <property name="window-position">center</property>
+    <property name="width-request">1360</property>
+    <property name="height-request">820</property>
     <child>
       <object class="GtkBox" id="root_box">
         <property name="visible">True</property>
@@ -35,7 +37,7 @@
               <object class="GtkBox" id="left_block">
                 <property name="visible">True</property>
                 <property name="orientation">vertical</property>
-                <property name="spacing">8</property>
+                <property name="spacing">10</property>
                 <property name="margin-end">10</property>
                 <child>
                   <object class="GtkLabel" id="lbl_models_header">
@@ -45,6 +47,28 @@
                     <attributes>
                       <attribute name="weight" value="bold" />
                     </attributes>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkBox" id="model_pkg_box">
+                    <property name="visible">True</property>
+                    <property name="spacing">8</property>
+                    <property name="halign">end</property>
+                    <child>
+                      <object class="GtkButton" id="btn_download_model">
+                        <property name="visible">True</property>
+                        <property name="label">Download Model</property>
+                        <property name="tooltip-text">Download GGUF models from Hugging Face</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="btn_delete_model">
+                        <property name="visible">True</property>
+                        <property name="label">Delete Model</property>
+                        <property name="sensitive">True</property>
+                        <property name="tooltip-text">Delete the selected model directory from disk</property>
+                      </object>
+                    </child>
                   </object>
                 </child>
                 <child>
@@ -60,91 +84,6 @@
                         <property name="search-column">0</property>
                       </object>
                     </child>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkLabel" id="lbl_llm_status">
-                    <property name="visible">True</property>
-                    <property name="label">LLM: Stopped</property>
-                    <property name="xalign">0</property>
-                    <attributes>
-                      <attribute name="weight" value="bold" />
-                    </attributes>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkBox" id="mem_bars_box">
-                    <property name="visible">True</property>
-                    <property name="orientation">vertical</property>
-                    <property name="spacing">4</property>
-                    <property name="homogeneous">False</property>
-                    <child>
-                      <object class="GtkDrawingArea" id="mem_drawing_area">
-                        <property name="visible">True</property>
-                        <property name="height-request">22</property>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkLabel" id="lbl_mem_legend">
-                        <property name="visible">True</property>
-                        <property name="xalign">0</property>
-                        <property name="ellipsize">3</property>
-                      </object>
-                    </child>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkBox" id="model_buttons_box">
-                    <property name="visible">True</property>
-                    <child>
-                      <object class="GtkButton" id="btn_delete_model">
-                        <property name="visible">True</property>
-                        <property name="label">Delete Model</property>
-                        <property name="sensitive">True</property>
-                        <property name="tooltip-text">Delete the selected model directory from disk</property>
-                      </object>
-                    </child>
-                    <property name="spacing">6</property>
-                    <child>
-                      <object class="GtkButton" id="btn_download_model">
-                        <property name="visible">True</property>
-                        <property name="label">Download Model</property>
-                        <property name="tooltip-text">Download GGUF models from Hugging Face</property>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkButton" id="btn_start_single">
-                        <property name="visible">True</property>
-                        <property name="label">Start Model</property>
-                        <style>
-                          <class name="suggested-action" />
-                        </style>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkButton" id="btn_start_router">
-                        <property name="visible">True</property>
-                        <property name="label">Start Router</property>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkButton" id="btn_stop_llm">
-                        <property name="visible">True</property>
-                        <property name="label">Stop Server</property>
-                        <property name="halign">end</property>
-                        <property name="hexpand">True</property>
-                        <style>
-                          <class name="destructive-action" />
-                        </style>
-                      </object>
-                    </child>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkSeparator">
-                    <property name="visible">True</property>
-                    <property name="margin-top">4</property>
-                    <property name="margin-bottom">2</property>
                   </object>
                 </child>
                 <child>
@@ -344,15 +283,91 @@
                           <object class="GtkButton" id="btn_save_conf">
                             <property name="visible">True</property>
                             <property name="label">Save Config</property>
-                            <style>
-                              <class name="suggested-action" />
-                            </style>
                           </object>
                           <packing>
                             <property name="left-attach">3</property>
                             <property name="top-attach">4</property>
                           </packing>
                         </child>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkSeparator">
+                    <property name="visible">True</property>
+                    <property name="margin-top">4</property>
+                    <property name="margin-bottom">4</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkLabel" id="lbl_server_ctrl_header">
+                    <property name="visible">True</property>
+                    <property name="label">Server Control</property>
+                    <property name="xalign">0</property>
+                    <attributes>
+                      <attribute name="weight" value="bold" />
+                    </attributes>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkBox" id="model_buttons_box">
+                    <property name="visible">True</property>
+                    <property name="spacing">8</property>
+                    <child>
+                      <object class="GtkButton" id="btn_start_single">
+                        <property name="visible">True</property>
+                        <property name="label">Start Model</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="btn_start_router">
+                        <property name="visible">True</property>
+                        <property name="label">Start Router</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="btn_stop_llm">
+                        <property name="visible">True</property>
+                        <property name="label">Stop Server</property>
+                        <property name="halign">end</property>
+                        <property name="hexpand">True</property>
+                        <style>
+                          <class name="destructive-action" />
+                        </style>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkLabel" id="lbl_llm_status">
+                    <property name="visible">True</property>
+                    <property name="label">LLM: Stopped</property>
+                    <property name="xalign">0</property>
+                    <attributes>
+                      <attribute name="weight" value="bold" />
+                    </attributes>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkBox" id="mem_bars_box">
+                    <property name="visible">True</property>
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">4</property>
+                    <property name="homogeneous">False</property>
+                    <child>
+                      <object class="GtkDrawingArea" id="mem_drawing_area">
+                        <property name="visible">True</property>
+                        <property name="height-request">22</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkBox" id="mem_legend_box">
+                        <property name="visible">True</property>
+                        <property name="orientation">horizontal</property>
+                        <property name="spacing">16</property>
+                        <property name="valign">center</property>
+                        <property name="margin-top">2</property>
                       </object>
                     </child>
                   </object>
@@ -367,7 +382,7 @@
               <object class="GtkBox" id="right_block">
                 <property name="visible">True</property>
                 <property name="orientation">vertical</property>
-                <property name="spacing">8</property>
+                <property name="spacing">10</property>
                 <property name="margin-start">10</property>
                 <child>
                   <object class="GtkFrame" id="frame_services">
@@ -483,6 +498,9 @@
                 </child>
                 <child>
                   <object class="GtkBox" id="right_config_bar">
+                    <property name="visible">True</property>
+                    <property name="spacing">8</property>
+                    <property name="margin-top">2</property>
                     <child>
                       <object class="GtkCheckButton" id="chk_tray_icon">
                         <property name="visible">True</property>
@@ -492,9 +510,6 @@
                         <property name="tooltip-text">Enable or disable the system tray applet (llm-tray)</property>
                       </object>
                     </child>
-                    <property name="visible">True</property>
-                    <property name="spacing">8</property>
-                    <property name="margin-top">2</property>
                     <child>
                       <object class="GtkButton" id="btn_open_config">
                         <property name="visible">True</property>
@@ -603,7 +618,5 @@
         </child>
       </object>
     </child>
-    <property name="width-request">1360</property>
-    <property name="height-request">820</property>
   </object>
 </interface>

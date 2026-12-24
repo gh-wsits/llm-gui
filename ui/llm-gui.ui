@@ -96,6 +96,14 @@
                 <child>
                   <object class="GtkBox" id="model_buttons_box">
                     <property name="visible">True</property>
+                    <child>
+                      <object class="GtkButton" id="btn_delete_model">
+                        <property name="visible">True</property>
+                        <property name="label">Delete Model</property>
+                        <property name="sensitive">True</property>
+                        <property name="tooltip-text">Delete the selected model directory from disk</property>
+                      </object>
+                    </child>
                     <property name="spacing">6</property>
                     <child>
                       <object class="GtkButton" id="btn_download_model">

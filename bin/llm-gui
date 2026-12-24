@@ -370,6 +370,7 @@ class LLMControlCenter:
         self.builder.get_object("btn_start_router").connect("clicked", self._on_start_router)
         self.builder.get_object("btn_stop_llm").connect("clicked", self._on_stop_llm)
         self.builder.get_object("btn_download_model").connect("clicked", self._on_open_download_dialog)
+        self.builder.get_object("btn_delete_model").connect("clicked", self._on_delete_model)
         btn_ref = self.builder.get_object("btn_refresh")
         btn_ref.set_label("Reload")
         btn_ref.set_tooltip_text("Reload config.toml and rescan the models directory")
@@ -473,6 +474,8 @@ class LLMControlCenter:
 
     def _on_model_selected(self, selection: Gtk.TreeSelection):
         model, treeiter = selection.get_selected()
+        self.builder.get_object("btn_delete_model").set_sensitive(treeiter is not None)
+        self.builder.get_object("btn_delete_model").set_sensitive(treeiter is not None)
         if treeiter is None:
             return
         name = model[treeiter][0]
@@ -527,6 +530,56 @@ class LLMControlCenter:
             except ProcessLookupError:
                 pass
         pid_file.unlink(missing_ok=True)
+
+    def _on_delete_model(self, *_):
+        name = self._get_selected_model_name()
+        if not name:
+            return
+        model_dir = self.models_dir / name
+        if not model_dir.exists():
+            self.refresh_models()
+            return
+
+        # Prevent deleting while llama-server is running with this model (or in router mode)
+        if is_pid_running(self.state_dir / "llama.pid") is not None:
+            act = (self.state_dir / "active.txt").read_text(encoding="utf-8").strip() if (self.state_dir / "active.txt").exists() else ""
+            if act in (name, "ROUTER"):
+                warn = Gtk.MessageDialog(
+                    transient_for=self.window,
+                    flags=0,
+                    message_type=Gtk.MessageType.INFO,
+                    buttons=Gtk.ButtonsType.OK,
+                    text="Model Currently In Use",
+                )
+                warn.format_secondary_text(f"Please stop llama-server before deleting '{name}'.")
+                warn.run()
+                warn.destroy()
+                return
+
+        total_sz = sum(f.stat().st_size for f in model_dir.rglob("*") if f.is_file())
+        dlg = Gtk.MessageDialog(
+            transient_for=self.window,
+            flags=0,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.NONE,
+            text=f"Delete Model '{name}'?",
+        )
+        dlg.format_secondary_text(
+            f"This will permanently remove the directory and all files inside ({format_bytes(total_sz)}):\n\n{model_dir}"
+        )
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        btn_yes = dlg.add_button("Delete Permanently", Gtk.ResponseType.YES)
+        btn_yes.get_style_context().add_class("destructive-action")
+        resp = dlg.run()
+        dlg.destroy()
+
+        if resp == Gtk.ResponseType.YES:
+            shutil.rmtree(model_dir)
+            for eid in ("ent_description", "ent_ctx_size", "ent_cache_reuse", "ent_temp", "ent_top_p", "ent_top_k", "ent_min_p", "ent_extra_args"):
+                self.builder.get_object(eid).set_text("")
+            self.refresh_models()
+            self.builder.get_object("btn_delete_model").set_sensitive(len(self.models_store) > 0)
+            self.set_status(f"Deleted model '{name}' ({format_bytes(total_sz)} freed).")
 
     def _on_open_download_dialog(self, *_):
         def after_dl(folder_name: str):

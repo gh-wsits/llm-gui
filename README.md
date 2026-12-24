@@ -16,18 +16,18 @@ Built with strict separation between declarative UI (`ui/llm-gui.ui`) and Python
 ## Requirements
 
 * **Linux** with **Python 3.11+** and **GTK 3** (`python-gobject`, `gtk3`)
-* [`llama.cpp`](https://github(.)com/ggml-org/llama.cpp) (`llama-server` in your `PATH` or configured in `config.toml`)
+* [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`llama-server` in your `PATH` or configured in `config.toml`)
 * *Optional companion services:*
-  * [Open WebUI](https://github(.)com/open-webui/open-webui)
-  * [`whisper.cpp`](https://github(.)com/ggml-org/whisper.cpp) (`whisper-server`)
-  * [Piper TTS](https://github(.)com/OHF-Voice/piper1-gpl) + `fastapi`, `uvicorn`, `lingua-language-detector`
-  * [SearXNG](https://github(.)com/searxng/searxng)
+  * [Open WebUI](https://github.com/open-webui/open-webui)
+  * [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (`whisper-server`)
+  * [Piper TTS](https://github.com/OHF-Voice/piper1-gpl) + `fastapi`, `uvicorn`, `lingua-language-detector`
+  * [SearXNG](https://github.com/searxng/searxng)
 
 
 ## Installation
 
 ```bash
-git clone https://github(.)com/<YOUR-USERNAME>/llm-gui.git
+git clone https://github.com/gh-wsits/llm-gui.git
 cd llm-gui
 ./install.sh
 ```

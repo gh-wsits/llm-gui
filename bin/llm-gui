@@ -23,6 +23,11 @@ _spec = importlib.util.spec_from_file_location("llm_config", str(_CFG_MOD_PATH),
 llm_config = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(llm_config)
 
+_dl_path = str(Path(__file__).resolve().parent / "llm-downloader.py")
+_dl_spec = importlib.util.spec_from_file_location("llm_downloader", _dl_path)
+llm_downloader = importlib.util.module_from_spec(_dl_spec)
+_dl_spec.loader.exec_module(llm_downloader)
+
 _LOCAL_UI = Path(__file__).resolve().parent.parent / "ui/llm-gui.ui"
 UI_FILE = _LOCAL_UI if _LOCAL_UI.exists() else Path.home() / ".local/share/llm-gui/llm-gui.ui"
 
@@ -364,6 +369,7 @@ class LLMControlCenter:
         self.builder.get_object("btn_start_single").connect("clicked", self._on_start_single)
         self.builder.get_object("btn_start_router").connect("clicked", self._on_start_router)
         self.builder.get_object("btn_stop_llm").connect("clicked", self._on_stop_llm)
+        self.builder.get_object("btn_download_model").connect("clicked", self._on_open_download_dialog)
         btn_ref = self.builder.get_object("btn_refresh")
         btn_ref.set_label("Reload")
         btn_ref.set_tooltip_text("Reload config.toml and rescan the models directory")
@@ -521,6 +527,16 @@ class LLMControlCenter:
             except ProcessLookupError:
                 pass
         pid_file.unlink(missing_ok=True)
+
+    def _on_open_download_dialog(self, *_):
+        def after_dl(folder_name: str):
+            self.refresh_models()
+            for row in self.models_store:
+                if row[0] == folder_name:
+                    self.models_tree.get_selection().select_iter(row.iter)
+                    break
+            self.set_status(f"Downloaded '{folder_name}' and created default model.conf.")
+        llm_downloader.ModelDownloadDialog(self.window, self.models_dir, self.llama_cfg, after_dl)
 
     def _on_start_single(self, *_):
         name = self._get_selected_model_name()
